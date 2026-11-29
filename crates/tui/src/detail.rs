@@ -79,6 +79,8 @@ pub(crate) fn detail_pane(f: &mut Frame, shared: &Shared, ui: &Ui, area: Rect) {
     });
     // Who the machine is for (`--owner`, `spend assign`), when it has an owner.
     let owner = shared.owners.get(&mark_key(pod));
+    // Its reap end time (`up --lifespan`, `pods reap set`), when it has a policy.
+    let ends = shared.ends.get(&mark_key(pod));
     // Its AI keys as its last deep check found them (`ok, $4.97 of $5.00 left`, or the FAIL and
     // what to run): shown when that check judged them.
     let key_check = shared.snap.pods.get(ui.selected).and_then(|sp| sp.health.as_ref()).and_then(|h| state::key_check_line(&h.keys));
@@ -89,6 +91,7 @@ pub(crate) fn detail_pane(f: &mut Frame, shared: &Shared, ui: &Ui, area: Rect) {
         + u16::from(ai.is_some())
         + u16::from(caps.is_some())
         + u16::from(owner.is_some())
+        + u16::from(ends.is_some())
         + u16::from(key_check.is_some())
         + u16::from(course_check.is_some());
     let show_graphs = inner.height >= fact_lines + 3 + procs_h + commits_h + 6;
@@ -258,6 +261,10 @@ pub(crate) fn detail_pane(f: &mut Frame, shared: &Shared, ui: &Ui, area: Rect) {
     ];
     if let Some(o) = owner {
         facts.push(fact("owner:", one(fit(format!("{o}  (`arena spend` has what it cost)")), plain)));
+    }
+    if let Some(e) = ends {
+        let how = if e.starts_with("HARD") { "terminated then, NO backup — `arena pods reap set <name> --extend 2h`" } else { "`arena pods reap status`" };
+        facts.push(fact("ends:", one(fit(format!("{e}  ({how})")), plain)));
     }
     if let Some((text, tone)) = ai {
         facts.push(fact("ai key:", one(fit(text), tone.map(tone_style).unwrap_or(plain))));

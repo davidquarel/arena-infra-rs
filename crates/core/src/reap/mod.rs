@@ -448,6 +448,9 @@ pub enum Trigger {
     Expiry,
     /// Idle for `idle_after_secs`.
     Idle,
+    /// Past `expires_at` on a `hard` policy: terminated whatever the pod is doing — no probe, no
+    /// backup (a temporary machine for a job, which must not outlive it).
+    HardExpiry,
 }
 
 impl Trigger {
@@ -455,6 +458,7 @@ impl Trigger {
         match self {
             Trigger::Expiry => "expiry",
             Trigger::Idle => "idle",
+            Trigger::HardExpiry => "hard expiry",
         }
     }
 }
@@ -722,6 +726,12 @@ pub struct PodPolicy {
     pub expires_at: Option<u64>,
     /// Idle window, seconds.
     pub idle_after_secs: Option<u64>,
+    /// A HARD expiry (`--hard`, `--lifespan`): at `expires_at` the pod is terminated whatever it
+    /// is doing — never probed, never backed up, on any provider that can terminate (Vast
+    /// included). Only with `expires_at` and no idle window. Absent (false) in older files, and
+    /// never written when false, so a file without hard policies reads the same in older builds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hard: bool,
     pub set_at: u64,
     /// What set it: `set`, `up`, `create`.
     pub set_by: String,
@@ -765,6 +775,7 @@ impl PodPolicy {
             name: pod.name.clone(),
             expires_at,
             idle_after_secs,
+            hard: false,
             set_at: now,
             set_by: set_by.to_string(),
             note,
@@ -792,6 +803,12 @@ impl PodPolicy {
     /// Expiry only (no idle window): not probed until [`EXPIRY_PROBE_LEAD`] before it.
     pub fn expiry_only(&self) -> bool {
         self.expires_at.is_some() && self.idle_after_secs.is_none()
+    }
+
+    /// A hard expiry: `hard`, with an end time and no idle window (a policy with an idle window
+    /// is never hard — `reap set` refuses the mix).
+    pub fn is_hard(&self) -> bool {
+        self.hard && self.expiry_only()
     }
 }
 
@@ -1053,6 +1070,30 @@ pub fn lock_state(pod: &Pod) -> Option<bool> {
         "hetzner" => pod.delete_protected,
         _ => None,
     }
+}
+
+/// The `ENDS` labels for `pods` (one per pod, `pods list`'s column and the dashboard's), from the
+/// reaper's state as it is now: `Ok(None)` when the reaper keeps no state here (no explicit
+/// `ARENA_STATE_DIR`, or no state file yet); `Err` when the state can't be read.
+pub fn ends_labels(cfg: &Config, pods: &[Pod], now: u64, tz: i64) -> Result<Option<Vec<String>>, String> {
+    let Ok(dir) = crate::snapshot::state_dir_explicit(cfg) else { return Ok(None) };
+    let state = match store::Store::new(dir).load_if_any() {
+        Ok(Some(s)) => s,
+        Ok(None) => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let naming = crate::selector::Naming::from_config(cfg);
+    let v2 = matches!(crate::provider::RunpodApi::from_config(cfg), Ok(crate::provider::RunpodApi::V2));
+    Ok(Some(
+        pods.iter()
+            .map(|p| {
+                let pol = state.pods.get(&key(&p.provider, &p.id));
+                let pin = state.pins.iter().find(|x| x.holds(&p.name, &p.id, now));
+                let inert = pol.and_then(|pol| judge::inert_why(pol, p, pods, v2));
+                render::ends_label(pol, pin, p, &naming, inert.as_deref(), now, tz)
+            })
+            .collect(),
+    ))
 }
 
 #[cfg(test)]

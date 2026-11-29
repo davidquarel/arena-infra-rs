@@ -1349,21 +1349,37 @@ pub(crate) struct ReapAtCreate {
     /// Have the opt-in reaper terminate each pod after this long fully idle (`8h`)
     #[arg(long, value_name = "DUR")]
     idle_after: Option<String>,
+    /// Make --expire-in/--expire-at HARD: terminate then, whatever runs, with NO backup
+    ///
+    /// For temporary machines; works on any provider (Vast included). Needs REAP_ENABLED=1 and
+    /// the reap cron line (`cron install --reap apply`).
+    #[arg(long, conflicts_with = "idle_after")]
+    hard: bool,
+    /// Temporary machine: TERMINATE it this long from now, NO backup (`6h`, `2d`)
+    ///
+    /// The same as `--expire-in DUR --hard`. Any provider (Vast included). Needs REAP_ENABLED=1
+    /// and the reap cron line (`cron install --reap apply`). Change it later with `pods reap set
+    /// <name> --extend/--expire-in/--soft`, or `pods reap clear <name>`.
+    #[arg(long, value_name = "DUR", conflicts_with_all = ["expire_in", "expire_at", "idle_after", "hard"])]
+    lifespan: Option<String>,
 }
 
 impl ReapAtCreate {
     /// The policy and where to record it (`None`: no flag given). Errors before any create —
     /// also when `provider` (where the pods go) is one the reaper never acts on (RR2).
     pub(crate) fn resolve(&self, cfg: &Config, provider: &str) -> Result<Option<(reap::CreatePolicy, arena_core::reap::store::Store)>> {
-        let asked = self.expire_in.is_some() || self.expire_at.is_some() || self.idle_after.is_some();
-        if let (true, Some(why)) = (asked, reap::create_flags_refusal(cfg, provider)) {
+        let hard = self.hard || self.lifespan.is_some();
+        let expire_in = self.lifespan.as_deref().or(self.expire_in.as_deref());
+        let asked = expire_in.is_some() || self.expire_at.is_some() || self.idle_after.is_some() || hard;
+        if let (true, Some(why)) = (asked, reap::create_flags_refusal(cfg, provider, hard)) {
             anyhow::bail!("{why}");
         }
         reap::resolve_create_policy(
             cfg,
-            self.expire_in.as_deref(),
+            expire_in,
             self.expire_at.as_deref(),
             self.idle_after.as_deref(),
+            hard,
             arena_core::snapshot::unix_now(),
             &reap::real::resolve_local,
         )

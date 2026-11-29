@@ -211,12 +211,34 @@ pub fn provider_refusal(pod: &Pod, runpod_v2: bool) -> Option<String> {
 /// outside arena (R6), a name two listed pods share or a `-old`/`-new` twin listed (R5).
 /// `None` = it can. `all` = the listing.
 pub fn inert_why(policy: &PodPolicy, pod: &Pod, all: &[Pod], runpod_v2: bool) -> Option<String> {
+    if policy.is_hard() {
+        return hard_inert_why(policy, pod, all);
+    }
     if !provider_supported(pod, runpod_v2) {
         return Some(if pod.provider == "runpod" { "RunPod v1".to_string() } else { pod.provider.clone() });
     }
     // The listing doesn't say whether it's locked (R8: never reaped until it does).
     if lock_state(pod).is_none() {
         return Some("lock state unknown".into());
+    }
+    if policy.name != pod.name {
+        return Some("renamed outside arena".into());
+    }
+    if all.iter().filter(|p| p.name == pod.name).count() > 1 {
+        return Some("name shared".into());
+    }
+    let twins = [format!("{}-old", pod.name), format!("{}-new", pod.name)];
+    if all.iter().any(|p| twins.contains(&p.name)) {
+        return Some("twin listed".into());
+    }
+    None
+}
+
+/// [`inert_why`] for a HARD policy: the provider can't terminate, a pod renamed outside arena, a
+/// shared name or a twin listed. An unreported lock state is not a reason (Vast reports none).
+fn hard_inert_why(policy: &PodPolicy, pod: &Pod, all: &[Pod]) -> Option<String> {
+    if hard_provider_refusal(pod).is_some() {
+        return Some(pod.provider.clone());
     }
     if policy.name != pod.name {
         return Some("renamed outside arena".into());
@@ -277,6 +299,61 @@ pub fn pre_ssh_gate<'a>(policy: &PodPolicy, listed: Listed<'a>, ctx: &GateCtx) -
         if ctx.now.saturating_add(EXPIRY_PROBE_LEAD) < exp {
             return Err(Row::Scheduled);
         }
+    }
+    Ok(pod)
+}
+
+/// Why a HARD expiry can never act on `pod`'s provider (`None`: it can) — any backend arena can
+/// terminate ([`Op::Terminate`]): RunPod (v1 or v2), Vast, Hetzner, Shadeform. A hard expiry
+/// needs neither the identity guard nor the lock state the soft reaper's backup relies on: it
+/// terminates by provider id after a fresh re-listing under the same name.
+pub fn hard_provider_refusal(pod: &Pod) -> Option<String> {
+    let support = match Backend::named(&pod.provider) {
+        Some(b) => capability::support(b, Op::Terminate),
+        None => capability::UNKNOWN_BACKEND,
+    };
+    support.refusal()
+}
+
+/// The gate for a HARD policy (no SSH, ever): listed, a terminable provider, this fleet's name,
+/// held by exactly one pod with no `-old`/`-new` twin, the name it was given, not locked (a lock
+/// state the provider doesn't report — Vast — is no lock), not pinned, no terminate pending —
+/// and past its end time (else [`Row::Scheduled`]). Any status: a stopped pod still goes.
+/// `Ok(pod)` = past its end time; whether it may act yet is [`hard_expiry_due`]'s.
+pub fn hard_gate<'a>(policy: &PodPolicy, listed: Listed<'a>, ctx: &GateCtx, now: u64) -> Result<&'a Pod, Row> {
+    if !policy.is_hard() {
+        return Err(Row::NoPolicy);
+    }
+    let pod = match listed {
+        Listed::Failed | Listed::NotQueried => return Err(Row::ListingFailed),
+        Listed::Gone => return Err(Row::Pruned),
+        Listed::Pod(p) => p,
+    };
+    if hard_provider_refusal(pod).is_some() {
+        return Err(Row::ProviderUnsupported);
+    }
+    if !ctx.naming.reapable(&pod.name) {
+        return Err(Row::NotOnList);
+    }
+    let twins = [format!("{}-old", pod.name), format!("{}-new", pod.name)];
+    let same_name = ctx.listed.iter().filter(|p| p.name == pod.name).count();
+    if same_name != 1 || ctx.listed.iter().any(|p| twins.contains(&p.name)) {
+        return Err(Row::DuplicateOrTwin);
+    }
+    if policy.name != pod.name {
+        return Err(Row::NameMismatch);
+    }
+    if lock_state(pod) == Some(true) {
+        return Err(Row::Locked);
+    }
+    if ctx.pins.iter().any(|p| p.holds(&pod.name, &pod.id, ctx.now)) {
+        return Err(Row::Pinned);
+    }
+    if policy.terminating.is_some() {
+        return Err(Row::Terminating);
+    }
+    if policy.expires_at.is_none_or(|e| e > now) {
+        return Err(Row::Scheduled);
     }
     Ok(pod)
 }
@@ -761,6 +838,19 @@ pub fn overdue(policy: &PodPolicy, now: u64) -> bool {
     policy.expires_at.is_some_and(|e| e <= now)
 }
 
+/// A HARD expiry is due: the policy is hard, its end time has passed, and a clock-verified run
+/// first saw it passed at least [`EXPIRY_CONFIRM`] ago — one run alone never decides, as for a
+/// soft expiry. Nothing about the pod itself is asked: no observation, no quiet tail.
+pub fn hard_expiry_due(policy: &PodPolicy, now: u64) -> bool {
+    if !policy.is_hard() {
+        return false;
+    }
+    match (policy.expires_at, policy.first_due_seen) {
+        (Some(exp), Some(seen)) => exp <= now && seen <= now && now - seen >= EXPIRY_CONFIRM,
+        _ => false,
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // The decision (R15–R29)
 // ---------------------------------------------------------------------------------------
@@ -854,9 +944,9 @@ pub fn due_row(policy: &PodPolicy, now: u64, mode: Mode) -> Decision {
 /// (the longest streak first). `(key, trigger, expires_at, streak span)`.
 pub fn order_candidates(mut c: Vec<(String, Trigger, Option<u64>, u64)>) -> Vec<String> {
     c.sort_by(|a, b| match (a.1, b.1) {
-        (Trigger::Expiry, Trigger::Idle) => std::cmp::Ordering::Less,
-        (Trigger::Idle, Trigger::Expiry) => std::cmp::Ordering::Greater,
-        (Trigger::Expiry, Trigger::Expiry) => a.2.cmp(&b.2).then(a.0.cmp(&b.0)),
+        (Trigger::Expiry | Trigger::HardExpiry, Trigger::Idle) => std::cmp::Ordering::Less,
+        (Trigger::Idle, Trigger::Expiry | Trigger::HardExpiry) => std::cmp::Ordering::Greater,
+        (Trigger::Expiry | Trigger::HardExpiry, Trigger::Expiry | Trigger::HardExpiry) => a.2.cmp(&b.2).then(a.0.cmp(&b.0)),
         (Trigger::Idle, Trigger::Idle) => b.3.cmp(&a.3).then(a.0.cmp(&b.0)),
     });
     c.into_iter().map(|(k, ..)| k).collect()
@@ -1049,6 +1139,8 @@ impl TriggerProof {
         let due = match trigger {
             Trigger::Expiry => expiry_due(policy, now),
             Trigger::Idle => idle_due(policy),
+            // A hard expiry is never decided from an observation: [`TriggerProof::hard`].
+            Trigger::HardExpiry => false,
         };
         if !due {
             return Err(Row::ReprobeNotIdle);
@@ -1062,6 +1154,27 @@ impl TriggerProof {
             decided_at: obs.t,
             container: obs.container.clone().ok_or(Row::ReprobeNotIdle)?,
             scan_from: obs.scan_from.ok_or(Row::ReprobeNotIdle)?,
+        })
+    }
+
+    /// A hard expiry's proof: the policy is hard and [`hard_expiry_due`] at `now`. No
+    /// observation is involved (no container, no scan): [`ReapTicket::issue_hard`] alone takes it.
+    pub fn hard(policy: &PodPolicy, now: u64) -> Result<TriggerProof, Row> {
+        if !policy.is_hard() {
+            return Err(Row::NoPolicy);
+        }
+        if !hard_expiry_due(policy, now) {
+            return Err(Row::ExpiryConfirming);
+        }
+        Ok(TriggerProof {
+            key: policy.key(),
+            provider: policy.provider.clone(),
+            id: policy.id.clone(),
+            name: policy.name.clone(),
+            trigger: Trigger::HardExpiry,
+            decided_at: now,
+            container: String::new(),
+            scan_from: 0,
         })
     }
 
@@ -1170,6 +1283,35 @@ pub fn relist_verdict(listed: Listed, all_ok: &[Pod], partial: bool, expect_key:
     Ok(RelistProof { key: expect_key.to_string(), at: listed_at })
 }
 
+/// [`relist_verdict`] for a HARD expiry: the same fresh re-listing, same id and name, no shared
+/// name or `-old`/`-new` twin, no other provider's listing failed — but any status (a stopped or
+/// exited pod still bills its disk, and the point is that it goes) and a lock state that may be
+/// unreported (Vast has none); a lock reported ON still refuses ([`Row::Locked`]).
+pub fn relist_verdict_hard(listed: Listed, all_ok: &[Pod], partial: bool, expect_key: &str, expect_name: &str, listed_at: u64, now: u64) -> Result<RelistProof, Row> {
+    if listed_at > now || now - listed_at > RELIST_MAX_AGE {
+        return Err(Row::RelistFailed);
+    }
+    let pod = match listed {
+        Listed::Pod(p) => p,
+        Listed::Gone => return Err(Row::GoneBeforeReap),
+        Listed::Failed | Listed::NotQueried => return Err(Row::RelistFailed),
+    };
+    if key(&pod.provider, &pod.id) != expect_key || pod.name != expect_name {
+        return Err(Row::RelistFailed);
+    }
+    if lock_state(pod) == Some(true) {
+        return Err(Row::Locked);
+    }
+    let twins = [format!("{expect_name}-old"), format!("{expect_name}-new")];
+    if all_ok.iter().filter(|p| p.name == expect_name).count() != 1 || all_ok.iter().any(|p| twins.contains(&p.name)) {
+        return Err(Row::DuplicateOrTwin);
+    }
+    if partial {
+        return Err(Row::PartialListing);
+    }
+    Ok(RelistProof { key: expect_key.to_string(), at: listed_at })
+}
+
 /// The state re-read just before the terminate still allows it — constructed only by
 /// [`recheck_state`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1194,6 +1336,7 @@ pub fn recheck_state(state: &ReapState, k: &str, trigger: Trigger, obs: &[Observ
     let due = match trigger {
         Trigger::Expiry => expiry_due(&view, now),
         Trigger::Idle => idle_due(&view),
+        Trigger::HardExpiry => hard_expiry_due(&view, now),
     };
     if !due {
         return Err(Row::StreakShort);
@@ -1310,6 +1453,9 @@ impl ReapTicket {
         recheck: RecheckProof,
     ) -> Result<ReapTicket, Row> {
         let k = &trigger.key;
+        if trigger.trigger == Trigger::HardExpiry {
+            return Err(Row::RelistFailed);
+        }
         if [&wal.key, &backup.key, &relist.key, &recheck.key].iter().any(|x| *x != k) {
             return Err(Row::RelistFailed);
         }
@@ -1325,6 +1471,25 @@ impl ReapTicket {
         // started — no stretch between the two went unwatched.
         if quiet.scan_from > trigger.scan_from {
             return Err(Row::PostBackupNotQuiet);
+        }
+        Ok(ReapTicket::new(trigger))
+    }
+
+    /// A HARD expiry's ticket: the run's gate, the hard trigger, a durable write-ahead, a fresh
+    /// re-listing ([`relist_verdict_hard`]) and the state re-read — all about the same pod, in
+    /// order. No backup and no quiet check: a hard policy is a promise that nothing on the pod
+    /// needs keeping.
+    pub fn issue_hard(_run: RunGate, trigger: TriggerProof, wal: WriteAheadProof, relist: RelistProof, recheck: RecheckProof) -> Result<ReapTicket, Row> {
+        if trigger.trigger != Trigger::HardExpiry {
+            return Err(Row::RelistFailed);
+        }
+        let k = &trigger.key;
+        if [&wal.key, &relist.key, &recheck.key].iter().any(|x| *x != k) {
+            return Err(Row::RelistFailed);
+        }
+        let order = [trigger.decided_at, wal.at, relist.at];
+        if order.windows(2).any(|w| w[0] > w[1]) {
+            return Err(Row::RelistFailed);
         }
         Ok(ReapTicket::new(trigger))
     }

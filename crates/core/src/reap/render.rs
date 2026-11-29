@@ -213,6 +213,10 @@ pub fn ends_label(policy: Option<&PodPolicy>, pin: Option<&Pin>, pod: &Pod, nami
         _ => {}
     }
     let mut parts_out = Vec::new();
+    if let (true, Some(e)) = (p.is_hard(), p.expires_at) {
+        // Hard: nothing defers it, so no "(in use)": overdue only until the next run acts.
+        return if e <= now { format!("HARD: due ({} ago)", fmt_span(now - e)) } else { format!("HARD {}", when(e, now, tz)) };
+    }
     if let Some(e) = p.expires_at {
         if e <= now {
             let mut s = format!("OVERDUE {}", fmt_span(now - e));
@@ -234,7 +238,7 @@ pub fn ends_label(policy: Option<&PodPolicy>, pin: Option<&Pin>, pod: &Pod, nami
 pub fn policy_label(p: &PodPolicy, now: u64, tz: i64) -> String {
     let mut v = Vec::new();
     if let Some(e) = p.expires_at {
-        v.push(format!("expiry {}", when(e, now, tz)));
+        v.push(format!("{} {}", if p.is_hard() { "HARD expiry" } else { "expiry" }, when(e, now, tz)));
     }
     if let Some(w) = p.idle_after_secs {
         v.push(format!("idle {}", fmt_span(w)));
@@ -410,6 +414,16 @@ pub const BANNER_LINE: &str = r#"case $- in *i*) [ -r "$HOME/.arena/NOTICE" ] &&
 
 /// The participant notice (`~/.arena/NOTICE`), plain text.
 pub fn notice_text(name: &str, p: &PodPolicy, tz: i64) -> String {
+    if let (true, Some(e)) = (p.is_hard(), p.expires_at) {
+        return format!(
+            "─── arena: {name} is a TEMPORARY machine ───\n  • it will be TERMINATED at {} (UTC{}) — its hard end time —\n    \
+             whatever is running, with NO backup: the machine and its disk are deleted.\n  \
+             Copy off anything you need before then. To keep it longer, ask whoever started it to run\n  \
+             `arena pods reap set {name} --extend <DUR>` (or `--soft`, or `reap clear {name}`).\n",
+            fmt_local(e, tz),
+            fmt_tz(tz)
+        );
+    }
     let mut s = format!("─── arena: {name} is set to be shut down automatically ───\n");
     if let Some(e) = p.expires_at {
         s.push_str(&format!("  • at {} (UTC{}) — its end time;\n", fmt_local(e, tz), fmt_tz(tz)));
@@ -458,6 +472,14 @@ pub fn wall_command(name: &str, trigger: Trigger, in_secs: u64) -> String {
     let why = match trigger {
         Trigger::Expiry => "its end time",
         Trigger::Idle => "no activity",
+        Trigger::HardExpiry => {
+            let msg = format!(
+                "arena: {name} will be TERMINATED in about {} (its hard end time) — whatever is running, with NO backup. \
+                 Copy off anything you need now.",
+                fmt_span(in_secs)
+            );
+            return format!("command -v wall >/dev/null 2>&1 && printf '%s\\n' {} | wall 2>/dev/null; true", sq(&msg));
+        }
     };
     let msg = format!(
         "arena: {name} will be shut down in about {} ({why}) unless it is in use. Your home is backed up first. \

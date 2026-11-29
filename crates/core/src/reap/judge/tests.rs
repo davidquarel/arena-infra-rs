@@ -1133,3 +1133,186 @@ fn plan_since_cases() {
     p.observations = streak_of(&[T - MAX_GAP - 1]);
     assert_eq!(plan_since(&p, T), Since::Back(FIRST_SCAN_BACK));
 }
+
+// ---------------------------------------------------------------------------------------
+// HARD expiries (`--hard`, `--lifespan`): no probe, no backup, any terminable provider
+// ---------------------------------------------------------------------------------------
+
+fn vast(name: &str, id: &str) -> Pod {
+    Pod { provider: "vast".into(), locked: None, ..rp(name, id) }
+}
+
+fn hard_policy(pod: &Pod, exp: u64) -> PodPolicy {
+    let mut p = policy(pod, Some(exp), None);
+    p.hard = true;
+    p
+}
+
+/// `is_hard` needs the flag, an end time and no idle window.
+#[test]
+fn is_hard_needs_an_end_time_and_no_idle_window() {
+    let a = vast("devtest-alpha", "v1");
+    assert!(hard_policy(&a, T).is_hard());
+    assert!(!policy(&a, Some(T), None).is_hard(), "not flagged");
+    let mut idle = hard_policy(&a, T);
+    idle.idle_after_secs = Some(3600);
+    assert!(!idle.is_hard(), "an idle window makes it soft");
+    let mut none = hard_policy(&a, T);
+    none.expires_at = None;
+    assert!(!none.is_hard(), "no end time");
+}
+
+/// The hard gate: no SSH, any status, Vast's missing lock state is no lock — but everything
+/// that says "not this pod" or "not now" still refuses, in order.
+#[test]
+fn hard_gate_rows() {
+    let l = list();
+    let naming = Naming { prefix: "devtest", list: &l };
+    let a = vast("devtest-alpha", "va");
+    let pins = vec![Pin { name: "devtest-charlie".into(), id: None, until: None, note: None, set_at: T }];
+    let listed = vec![a.clone(), vast("devtest-bravo", "vb1"), vast("devtest-bravo", "vb2"), vast("devtest-charlie", "vc"), vast("devtest-delta", "vd"), vast("devtest-delta-old", "vdo")];
+    let ctx = GateCtx { naming: &naming, runpod_v2: true, pins: &pins, listed: &listed, now: T };
+    let gate = |pol: &PodPolicy, l: Listed| hard_gate(pol, l, &ctx, T).map(|p| p.id.clone());
+    let p = |pod: &Pod| hard_policy(pod, T - 60);
+    assert_eq!(gate(&p(&a), Listed::Pod(&a)), Ok("va".into()), "past its end time: due (Vast, no lock state)");
+    let stopped = Pod { status: "EXITED".into(), ssh_ip: None, ssh_port: None, ..a.clone() };
+    assert_eq!(gate(&p(&a), Listed::Pod(&stopped)), Ok("va".into()), "a stopped pod still goes (it bills its disk)");
+    let soft = policy(&a, Some(T - 60), None);
+    let cases: Vec<(&str, PodPolicy, Listed, Row)> = vec![
+        ("soft policy", soft, Listed::Pod(&a), Row::NoPolicy),
+        ("listing failed", p(&a), Listed::Failed, Row::ListingFailed),
+        ("gone", p(&a), Listed::Gone, Row::Pruned),
+        ("future end time", hard_policy(&a, T + 60), Listed::Pod(&a), Row::Scheduled),
+        ("renamed", PodPolicy { name: "devtest-zulu".into(), ..p(&a) }, Listed::Pod(&a), Row::NameMismatch),
+        ("terminating", PodPolicy { terminating: Some(Terminating::new("r", Trigger::HardExpiry, T)), ..p(&a) }, Listed::Pod(&a), Row::Terminating),
+    ];
+    for (case, pol, l, row) in cases {
+        assert_eq!(gate(&pol, l), Err(row), "{case}");
+    }
+    let off = vast("devtest-zulu", "va");
+    assert_eq!(gate(&p(&off), Listed::Pod(&off)), Err(Row::NotOnList), "off-list");
+    let b = &listed[1];
+    assert_eq!(gate(&p(b), Listed::Pod(b)), Err(Row::DuplicateOrTwin), "shared name");
+    let d = &listed[4];
+    assert_eq!(gate(&p(d), Listed::Pod(d)), Err(Row::DuplicateOrTwin), "a -old twin listed");
+    let c = &listed[3];
+    assert_eq!(gate(&p(c), Listed::Pod(c)), Err(Row::Pinned), "pinned");
+    let locked = Pod { locked: Some(true), ..rp("devtest-alpha", "va") };
+    let ctx2 = GateCtx { listed: std::slice::from_ref(&locked), ..ctx };
+    assert_eq!(hard_gate(&p(&locked), Listed::Pod(&locked), &ctx2, T).map(|p| p.id.clone()), Err(Row::Locked), "a lock reported on");
+    let odd = Pod { provider: "nimbus".into(), ..a.clone() };
+    let ctx3 = GateCtx { listed: std::slice::from_ref(&odd), ..ctx };
+    assert_eq!(hard_gate(&p(&odd), Listed::Pod(&odd), &ctx3, T).map(|p| p.id.clone()), Err(Row::ProviderUnsupported), "an unknown backend");
+}
+
+/// Due only once a clock-verified run saw it passed, EXPIRY_CONFIRM ago; never from a soft
+/// policy; and never through the soft path's decision.
+#[test]
+fn hard_expiry_needs_the_confirm_window() {
+    let a = vast("devtest-alpha", "va");
+    let mut p = hard_policy(&a, T - 3600);
+    assert!(!hard_expiry_due(&p, T), "never seen passed");
+    p.first_due_seen = Some(T - EXPIRY_CONFIRM + 1);
+    assert!(!hard_expiry_due(&p, T), "seen too recently");
+    p.first_due_seen = Some(T - EXPIRY_CONFIRM);
+    assert!(hard_expiry_due(&p, T));
+    assert!(!expiry_due(&p, T), "the soft rule (quiet tail) never fires for it");
+    let mut future = p.clone();
+    future.expires_at = Some(T + 1);
+    assert!(!hard_expiry_due(&future, T), "extended past now");
+    let mut soft = p.clone();
+    soft.hard = false;
+    assert!(!hard_expiry_due(&soft, T));
+    assert_eq!(TriggerProof::hard(&soft, T), Err(Row::NoPolicy));
+    let d = Decision { row: Row::Candidate, reasons: vec![], notify: None, trigger: Some(Trigger::HardExpiry) };
+    assert!(TriggerProof::from_decision(&p, &d, T).is_err(), "a hard trigger is never decided from an observation");
+}
+
+/// The hard re-listing: any status, no lock state needed — but the same pod, no twin, every
+/// provider listed.
+#[test]
+fn hard_relist_rows() {
+    let a = vast("devtest-alpha", "va");
+    let k = key("vast", "va");
+    let n = "devtest-alpha";
+    let ok = |l: Listed, all: &[Pod], partial: bool| relist_verdict_hard(l, all, partial, &k, n, T, T + 1).map(|_| ());
+    assert_eq!(ok(Listed::Pod(&a), std::slice::from_ref(&a), false), Ok(()));
+    let exited = Pod { status: "EXITED".into(), ..a.clone() };
+    assert_eq!(ok(Listed::Pod(&exited), std::slice::from_ref(&exited), false), Ok(()), "any status");
+    assert_eq!(relist_verdict(Listed::Pod(&a), std::slice::from_ref(&a), false, &k, n, T, T + 1), Err(Row::RelistFailed), "the soft one refuses Vast");
+    assert_eq!(ok(Listed::Gone, &[], false), Err(Row::GoneBeforeReap));
+    assert_eq!(ok(Listed::Failed, &[], false), Err(Row::RelistFailed));
+    assert_eq!(ok(Listed::Pod(&a), std::slice::from_ref(&a), true), Err(Row::PartialListing));
+    let twin = vast("devtest-alpha-new", "vn");
+    assert_eq!(ok(Listed::Pod(&a), &[a.clone(), twin], false), Err(Row::DuplicateOrTwin));
+    let renamed = Pod { name: "devtest-zulu".into(), ..a.clone() };
+    assert_eq!(ok(Listed::Pod(&renamed), std::slice::from_ref(&renamed), false), Err(Row::RelistFailed));
+    let locked = Pod { locked: Some(true), ..rp("devtest-alpha", "va") };
+    let kr = key("runpod", "va");
+    assert_eq!(relist_verdict_hard(Listed::Pod(&locked), std::slice::from_ref(&locked), false, &kr, n, T, T + 1).map(|_| ()), Err(Row::Locked));
+    assert_eq!(relist_verdict_hard(Listed::Pod(&a), std::slice::from_ref(&a), false, &k, n, T, T + RELIST_MAX_AGE + 1).map(|_| ()), Err(Row::RelistFailed), "stale");
+}
+
+/// The hard ticket: issued from the gate, the hard trigger, the write-ahead, the re-listing and
+/// the re-read state, in order and about one pod; the soft `issue` never takes a hard trigger.
+#[test]
+fn hard_ticket_issues_only_from_its_own_proofs() {
+    let a = vast("devtest-alpha", "va");
+    let mut p = hard_policy(&a, T - 3600);
+    p.first_due_seen = Some(T - EXPIRY_CONFIRM);
+    let mut state = ReapState::default();
+    state.pods.insert(p.key(), p.clone());
+    let run = || RunGate::check(&RunInputs { mode: Mode::Apply, enabled: true, held: false, clock_ok: true, dest_ok: true, caps_left: 1 }).unwrap();
+    let k = p.key();
+    let relist = || relist_verdict_hard(Listed::Pod(&a), std::slice::from_ref(&a), false, &k, &p.name, T + 2, T + 3).unwrap();
+    let recheck = || recheck_state(&state, &k, Trigger::HardExpiry, &[], T + 3).unwrap();
+    let t = ReapTicket::issue_hard(run(), TriggerProof::hard(&p, T).unwrap(), WriteAheadProof::saved(&k, T + 1), relist(), recheck()).unwrap();
+    assert_eq!((t.key(), t.trigger()), (k.clone(), Trigger::HardExpiry));
+    // Out of order: the write-ahead before the decision.
+    assert_eq!(ReapTicket::issue_hard(run(), TriggerProof::hard(&p, T).unwrap(), WriteAheadProof::saved(&k, T - 1), relist(), recheck()), Err(Row::RelistFailed));
+    // Another pod's write-ahead.
+    assert_eq!(ReapTicket::issue_hard(run(), TriggerProof::hard(&p, T).unwrap(), WriteAheadProof::saved("vast:other", T + 1), relist(), recheck()), Err(Row::RelistFailed));
+    // A recheck after an --extend: not due.
+    let mut extended = state.clone();
+    extended.pods.get_mut(&k).unwrap().expires_at = Some(T + 7200);
+    assert_eq!(recheck_state(&extended, &k, Trigger::HardExpiry, &[], T + 3).map(|_| ()), Err(Row::StreakShort));
+    // A hold since: refused.
+    let mut held = state.clone();
+    held.hold = Some(Hold { reason: "x".into(), set_at: T, auto: false });
+    assert_eq!(recheck_state(&held, &k, Trigger::HardExpiry, &[], T + 3).map(|_| ()), Err(Row::Held));
+}
+
+/// Old state files (no `hard`) read as soft, and a soft policy writes no `hard` key — so a
+/// state without hard policies is unchanged for older builds.
+#[test]
+fn hard_flag_is_backward_compatible_in_the_state_file() {
+    let a = vast("devtest-alpha", "va");
+    let soft = policy(&a, Some(T), None);
+    let json = serde_json::to_string(&soft).unwrap();
+    assert!(!json.contains("\"hard\""), "{json}");
+    let back: PodPolicy = serde_json::from_str(&json).unwrap();
+    assert!(!back.hard);
+    let hard = hard_policy(&a, T);
+    let json = serde_json::to_string(&hard).unwrap();
+    assert!(json.contains("\"hard\":true"), "{json}");
+    assert!(serde_json::from_str::<PodPolicy>(&json).unwrap().is_hard());
+}
+
+/// A hard policy's ENDS label: `HARD …` counting down, `HARD: due (…)` once passed — never
+/// "not reapable (vast)" nor "(in use)".
+#[test]
+fn hard_ends_label() {
+    let l = list();
+    let naming = Naming { prefix: "devtest", list: &l };
+    let a = vast("devtest-alpha", "va");
+    let p = hard_policy(&a, T + 2 * 3600);
+    let inert = inert_why(&p, &a, std::slice::from_ref(&a), true);
+    assert_eq!(inert, None, "Vast is fine for a hard expiry");
+    let label = render::ends_label(Some(&p), None, &a, &naming, None, T, 0);
+    assert!(label.starts_with("HARD ") && label.contains("in 2h"), "{label}");
+    let past = hard_policy(&a, T - 600);
+    let label = render::ends_label(Some(&past), None, &a, &naming, None, T, 0);
+    assert_eq!(label, "HARD: due (10m ago)");
+    let soft = policy(&a, Some(T + 3600), None);
+    assert_eq!(inert_why(&soft, &a, std::slice::from_ref(&a), true).as_deref(), Some("vast"));
+}

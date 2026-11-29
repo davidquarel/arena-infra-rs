@@ -253,6 +253,10 @@ struct Shared {
     /// spend ledger, read after each refresh records its listing) — the OWNER column and the
     /// detail view's `owner:` line. Rows with no owner aren't in it.
     owners: HashMap<String, String>,
+    /// Each row's reap end time by [`mark_key`] (`up --lifespan`, `pods reap set`: the reaper's
+    /// state, read after each refresh) — the ENDS column and the detail view's `ends:` line, as
+    /// `pods list` shows it. Rows with no policy aren't in it.
+    ends: HashMap<String, String>,
     /// Which Claude Code account each machine is on (`claude.json`, as each refresh reads it):
     /// the detail view's `tokens:` line. `None`: no file yet, or one that can't be read.
     claude: Option<arena_core::claude::State>,

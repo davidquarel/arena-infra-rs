@@ -19,6 +19,20 @@ alone tells releases apart. Say the new version in the entry that bumps it.
 Before this file, see the merged pull requests on GitHub (master `a335316`, 2026-10-21, and
 earlier).
 
+## 2026-11-29 · hard expiry for temporary machines: `--lifespan`, `reap set --hard`
+
+- `pods up/create --lifespan 6h` (or `--expire-in 6h --hard`) starts a temporary machine: at its
+  end time the reaper (`pods reap run --apply`, the reap cron line) **terminates it whatever it is
+  doing, with no backup** — no probe, no "in use" deferral. On any provider arena can terminate,
+  Vast included. For GPUs rented for one job, so a crash or a forgotten machine can't keep billing.
+- `pods reap set <names> --expire-in/--extend … --hard` makes a running machine's end time hard;
+  `--soft` makes it a normal expiry again; `reap clear` removes it.
+- `pods list`'s ENDS column says `HARD 18:00 (in 5h)` / `HARD: due (12m ago)`, and the dashboard
+  has an ENDS column too (any reap policy, not only hard ones).
+- Everything else about the reaper is unchanged; a hard policy still needs `REAP_ENABLED=1` in the
+  config file, the cron line, an NTP-synced clock, no hold, no pin and no lock. See
+  docs/BACKUPS.md, "Hard expiry".
+
 ## 2026-11-05 · config.env.example lists 100 machine names
 - The example's `MACHINE_NAME_LIST` now has 100 names: the original 55 and 45 more, chosen to be
   short and spelled as they sound. The list is sorted alphabetically.

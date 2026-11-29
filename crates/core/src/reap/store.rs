@@ -327,11 +327,12 @@ pub fn record_frozen(store: &Store, key: &str, run_id: &str, dirs: &FrozenDirs) 
 /// Mark the attempt's write-ahead "terminate sent", durably, right before the call (W7LR-1): a
 /// later run that finds the pod gone calls it reaped — its copy renamed to a reap's — only with
 /// this mark. Refused (no mark, so no terminate) unless this run's write-ahead is pending with
-/// its frozen copy recorded. Only a successful save yields the [`SentMark`] the terminate needs.
+/// its frozen copy recorded — but a HARD expiry's, which freezes nothing. Only a successful save
+/// yields the [`SentMark`] the terminate needs.
 pub fn mark_sent(store: &Store, key: &str, run_id: &str, now: u64) -> Result<SentMark, StoreError> {
     store.update(|s| {
         let t = own_write_ahead(s, key, run_id)?;
-        if t.frozen.is_none() {
+        if t.frozen.is_none() && t.trigger != Trigger::HardExpiry {
             return Err(format!("{key}: no completed freeze recorded"));
         }
         t.sent_at = Some(now);

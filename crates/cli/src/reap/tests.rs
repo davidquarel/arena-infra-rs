@@ -1495,7 +1495,9 @@ fn inv_single_path_in_the_source() {
     let code: String = src.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
     assert!(!code.contains(".terminate_pod("), "a direct terminate in reap.rs");
     assert!(!code.contains("terminate_pod_on("), "a direct terminate_pod_on in reap.rs");
-    assert_eq!(code.matches("ticket.terminate(").count(), 1);
+    // Two call sites, each on a ticket: the soft reap's (`act_one`) and the hard expiry's
+    // (`act_hard`) — still never a terminate without one.
+    assert_eq!(code.matches("ticket.terminate(").count(), 2);
     assert!(!code.contains("set_locked("), "the reaper never (un)locks");
 }
 
@@ -1575,20 +1577,20 @@ async fn one_run_at_a_time() {
 fn create_policy_is_resolved_once_and_recorded_per_create() {
     let w = World::new("create", "");
     let now = 1_791_460_800;
-    let (policy, store) = resolve_create_policy(&w.cfg, Some("8h"), None, Some("2h"), now, &|_| None).unwrap().unwrap();
-    assert_eq!(policy, CreatePolicy { expires_at: Some(now + 8 * 3600), idle_after_secs: Some(7200) });
+    let (policy, store) = resolve_create_policy(&w.cfg, Some("8h"), None, Some("2h"), false, now, &|_| None).unwrap().unwrap();
+    assert_eq!(policy, CreatePolicy { expires_at: Some(now + 8 * 3600), idle_after_secs: Some(7200), hard: false });
     for (i, name) in ["devtest-alpha", "devtest-bravo", "devtest-bravo"].iter().enumerate() {
         record_created(&store, &rp(name, &format!("id{i}"), 22001), policy, now + 60 * i as u64, "up");
     }
     let s = store.load().unwrap();
     assert_eq!(s.pods.len(), 3, "the replacement (id2) gets its own record");
     assert!(s.pods.values().all(|p| p.expires_at == Some(now + 8 * 3600) && p.set_by == "up"));
-    assert_eq!(resolve_create_policy(&w.cfg, None, None, None, now, &|_| None).unwrap().map(|(p, _)| p), None);
+    assert_eq!(resolve_create_policy(&w.cfg, None, None, None, false, now, &|_| None).unwrap().map(|(p, _)| p), None);
     let rel = Config::parse("ARENA_STATE_DIR=rel\nMACHINE_NAME_PREFIX=devtest");
-    let e = resolve_create_policy(&rel, Some("8h"), None, None, now, &|_| None).unwrap_err().to_string();
+    let e = resolve_create_policy(&rel, Some("8h"), None, None, false, now, &|_| None).unwrap_err().to_string();
     assert!(e.contains("absolute"), "{e}");
-    assert!(resolve_create_policy(&w.cfg, Some("5m"), None, None, now, &|_| None).is_err());
-    assert!(resolve_create_policy(&w.cfg, None, None, Some("5m"), now, &|_| None).unwrap_err().to_string().contains("REAP_IDLE_FLOOR_MINS"));
+    assert!(resolve_create_policy(&w.cfg, Some("5m"), None, None, false, now, &|_| None).is_err());
+    assert!(resolve_create_policy(&w.cfg, None, None, Some("5m"), false, now, &|_| None).unwrap_err().to_string().contains("REAP_IDLE_FLOOR_MINS"));
 }
 
 /// Scenario 21: `pods rename` updates the record (and a pin by id); `replace`/`migrate` say the
@@ -2136,11 +2138,11 @@ fn review_rr_create_flags_on_a_never_reaped_provider_are_silent_and_look_live() 
     let vast = Pod { provider: "vast".into(), locked: None, ..rp("devtest-alpha", "77", 22001) };
     let v1 = Pod { locked: None, ..rp("devtest-bravo", "pv1", 22002) };
     let naming = Naming::from_config(&w.cfg);
-    assert!(never_reaped(&vast, std::slice::from_ref(&vast), &naming, true).is_some(), "reap set refuses Vast");
-    assert!(never_reaped(&v1, std::slice::from_ref(&v1), &naming, false).is_some(), "reap set refuses RunPod v1");
+    assert!(never_reaped(&vast, std::slice::from_ref(&vast), &naming, true, false).is_some(), "reap set refuses Vast");
+    assert!(never_reaped(&v1, std::slice::from_ref(&v1), &naming, false, false).is_some(), "reap set refuses RunPod v1");
     // `up/create --expire-in 8h` accepts both and records them (nothing in resolve looks at the
     // provider; the create path prints nothing about it).
-    let (policy, store) = resolve_create_policy(&w.cfg, Some("8h"), None, None, T0, &|_| None).unwrap().unwrap();
+    let (policy, store) = resolve_create_policy(&w.cfg, Some("8h"), None, None, false, T0, &|_| None).unwrap().unwrap();
     record_created(&store, &vast, policy, T0, "up");
     record_created(&store, &v1, policy, T0, "up");
     let ends = ends_column(&w.cfg, &[vast.clone(), v1.clone()], T0 + 9 * 3600, 0).unwrap();
@@ -2412,23 +2414,23 @@ fn rr_create_flags_refuse_never_reaped_providers() {
     let v1 = Config::parse("RUNPOD_API=v1");
     let v2 = Config::parse("RUNPOD_API=v2");
     let table_v1 = support(Backend::RunpodV1, Op::Reap).refusal().unwrap();
-    let r = super::create_flags_refusal(&v1, "runpod").unwrap();
+    let r = super::create_flags_refusal(&v1, "runpod", false).unwrap();
     assert!(
         r.contains("RunPod REST v1") && r.contains(&table_v1) && r.contains(RUNPOD_V1_REMEDY) && r.contains("nothing was created"),
         "{r}"
     );
-    let r = super::create_flags_refusal(&v2, "vast").unwrap();
+    let r = super::create_flags_refusal(&v2, "vast", false).unwrap();
     assert!(r.contains("pods on vast") && r.contains(&support(Backend::Vast, Op::Reap).refusal().unwrap()) && !r.contains("RUNPOD_API"), "{r}");
-    let r = super::create_flags_refusal(&v2, "shadeform").unwrap();
+    let r = super::create_flags_refusal(&v2, "shadeform", false).unwrap();
     assert!(r.contains(&support(Backend::Shadeform, Op::Reap).refusal().unwrap()), "{r}");
-    assert_eq!(super::create_flags_refusal(&v2, "runpod"), None);
-    assert_eq!(super::create_flags_refusal(&Config::parse(""), "runpod"), None, "unset RUNPOD_API is v2");
-    assert_eq!(super::create_flags_refusal(&v1, "hetzner"), None);
+    assert_eq!(super::create_flags_refusal(&v2, "runpod", false), None);
+    assert_eq!(super::create_flags_refusal(&Config::parse(""), "runpod", false), None, "unset RUNPOD_API is v2");
+    assert_eq!(super::create_flags_refusal(&v1, "hetzner", false), None);
     // `reap set`'s refusal of the same pod, in the same words.
     let cohort = Config::parse("MACHINE_NAME_PREFIX=devtest\nMACHINE_NAME_LIST=( alpha )\nRUNPOD_API=v1\n");
     let naming = Naming::from_config(&cohort);
     let pod = rp("devtest-alpha", "pa", 22001);
-    let why = never_reaped(&pod, std::slice::from_ref(&pod), &naming, false).unwrap_or_default();
+    let why = never_reaped(&pod, std::slice::from_ref(&pod), &naming, false, false).unwrap_or_default();
     assert!(why.contains(&table_v1) && why.contains(RUNPOD_V1_REMEDY), "{why}");
     // ENDS: a record made inert by a rename outside arena, or a shared name, says so too.
     let w = World::new("rr-inert", "");
@@ -2579,7 +2581,7 @@ async fn rr_hold_and_release_work_with_a_corrupt_state() {
     let e = format!("{:#}", r.unwrap_err());
     assert!(e.contains(".bad-") && e.contains("hold`/`release` still work"), "{e}");
     // `up/create --expire-in` refuses before creating anything, naming the same recovery.
-    let e = format!("{:#}", resolve_create_policy(&w.cfg, Some("8h"), None, None, T0, &|_| None).unwrap_err());
+    let e = format!("{:#}", resolve_create_policy(&w.cfg, Some("8h"), None, None, false, T0, &|_| None).unwrap_err());
     assert!(e.contains("before creating pods with a policy") && e.contains(".bad-"), "{e}");
     w.reap(&["release"]).await.unwrap();
     assert_eq!(w.store().read_hold().unwrap(), None);
@@ -3090,4 +3092,119 @@ fn review_w7lr_the_notice_names_what_the_reap_tier_drops() {
         REAP_NOT_KEPT.contains(&"/.ssh/") || !REAP_NOT_KEPT_SUMMARY.contains("~/.ssh"),
         "the notice says ~/.ssh, the filter drops every .ssh/ at any depth: {REAP_NOT_KEPT:?}"
     );
+}
+
+
+// ---------------------------------------------------------------------------------------
+// HARD expiries (`reap set --hard`, `up --lifespan`)
+// ---------------------------------------------------------------------------------------
+
+fn vast_pod(name: &str, id: &str, port: u16) -> Pod {
+    Pod { provider: "vast".into(), locked: None, ..rp(name, id, port) }
+}
+
+/// A world with a Vast backend too.
+fn hard_world(tag: &str) -> World {
+    let w = World::new(tag, "");
+    w.fleet.backends.lock().unwrap().push(("vast".into(), Ok(Vec::new())));
+    w
+}
+
+/// A hard expiry on Vast: terminated once the end time is confirmed passed (EXPIRY_CONFIRM
+/// later), with NO probe, no backup — whatever the pod is doing. Only the T−60 min `wall`
+/// ever reaches the pod.
+#[tokio::test]
+async fn hard_expiry_terminates_without_probe_or_backup() {
+    let w = hard_world("hard");
+    let a = vast_pod("devtest-alpha", "va", 22001);
+    w.add(a.clone(), Sim::new("va", "vast"));
+    *w.fleet.strict.lock().unwrap() = false;
+    w.reap(&["set", "alpha", "--expire-in", "20m", "--hard"]).await.unwrap();
+    // I5 for the runs: nothing but list_by_provider and terminate_pod_on.
+    *w.fleet.strict.lock().unwrap() = true;
+    let p = w.state().pods["vast:va"].clone();
+    assert!(p.is_hard() && p.expires_at == Some(w.now() + 1200), "{p:?}");
+    w.remote.calls.lock().unwrap().clear();
+    w.step("apply").await;
+    assert_eq!(w.last_row(&a), Some(Row::Scheduled));
+    w.tick(1200); // the end time: first seen passed
+    w.step("apply").await;
+    assert_eq!(w.last_row(&a), Some(Row::ExpiryConfirming));
+    assert!(w.terminated().is_empty(), "one run alone never decides");
+    w.tick(600);
+    let (r, out) = w.run("apply").await;
+    assert_eq!(exit_code(&r), Some(0), "{r:?}\n{out}");
+    assert_eq!(w.terminated(), [("vast".to_string(), "va".to_string())], "{out}");
+    let calls = w.calls_to(22001);
+    assert!(calls.iter().all(|c| *c == "wall"), "no probe, no git, no notice: {calls:?}");
+    assert!(calls.contains(&"wall"), "the one warning went out: {calls:?}");
+    assert!(!w.order().iter().any(|l| l.starts_with("rsync")), "no backup: {:?}", w.order());
+    let s = w.state();
+    let t = &s.reaped["vast:va"];
+    assert_eq!((t.trigger, t.snapshot_dir.as_deref(), t.not_reaped), (Some(Trigger::HardExpiry), None, false), "{t:?}");
+    assert!(!s.pods.contains_key("vast:va"));
+    assert!(w.notified().iter().any(|l| l.contains("hard expiry") && l.contains("devtest-alpha")), "{:?}", w.notified());
+}
+
+/// Nothing about the pod defers a hard expiry — but the operator's switches still stop it:
+/// observe mode, a hold, a pin, a lock reported on, an `--extend`.
+#[tokio::test]
+async fn hard_expiry_obeys_the_operators_switches() {
+    let w = hard_world("hard-veto");
+    *w.fleet.strict.lock().unwrap() = false;
+    let a = vast_pod("devtest-alpha", "va", 22001);
+    w.add(a.clone(), Sim::new("va", "vast"));
+    w.reap(&["set", "alpha", "--expire-in", "15m", "--hard"]).await.unwrap();
+    w.tick(900);
+    w.step("apply").await; // first seen passed
+    w.tick(600);
+    w.step("observe").await;
+    assert_eq!(w.last_row(&a), Some(Row::WouldReap));
+    w.reap(&["hold", "--reason", "demo"]).await.unwrap();
+    w.step("apply").await;
+    assert!(w.terminated().is_empty(), "held");
+    w.reap(&["release"]).await.unwrap();
+    w.reap(&["pin", "alpha"]).await.unwrap();
+    w.step("apply").await;
+    assert_eq!(w.last_row(&a), Some(Row::Pinned));
+    w.reap(&["unpin", "alpha"]).await.unwrap();
+    w.reap(&["set", "alpha", "--extend", "1h"]).await.unwrap();
+    w.step("apply").await;
+    assert_eq!(w.last_row(&a), Some(Row::Scheduled), "extended");
+    assert!(w.terminated().is_empty());
+    // --soft: back to the soft rules — and on Vast, never reaped at all.
+    let e = w.reap(&["set", "alpha", "--soft"]).await.unwrap_err().to_string();
+    assert!(e.contains("never reaped") && e.contains("--hard"), "{e}");
+    // Clearing the end time removes the policy (and its hardness).
+    w.reap(&["clear", "alpha", "--expire"]).await.unwrap();
+    assert!(w.state().pods.is_empty());
+}
+
+/// `reap set` refuses what a hard expiry can't be, and a soft expiry still refuses Vast.
+#[tokio::test]
+async fn hard_set_rules() {
+    let w = hard_world("hard-set");
+    *w.fleet.strict.lock().unwrap() = false;
+    let a = vast_pod("devtest-alpha", "va", 22001);
+    let b = rp("devtest-bravo", "pb", 22002);
+    w.add(a.clone(), Sim::new("va", "vast"));
+    w.add(b.clone(), Sim::new("pb", "runpod"));
+    assert!(w.reap(&["set", "alpha", "--expire-in", "2h"]).await.unwrap_err().to_string().contains("never reaped"), "soft on Vast");
+    assert!(w.reap(&["set", "alpha", "--hard"]).await.unwrap_err().to_string().contains("end time"), "hard needs an end time");
+    let argv = ["arena", "pods", "reap", "set", "alpha", "--expire-in", "2h", "--hard", "--idle-after", "8h"];
+    assert!(super::super::Cli::try_parse_from(argv).is_err(), "--hard with --idle-after");
+    w.reap(&["set", "alpha", "--expire-in", "2h", "--hard"]).await.unwrap();
+    assert!(w.state().pods["vast:va"].is_hard());
+    // A soft policy turned hard (RunPod), and its idle window refused.
+    w.reap(&["set", "bravo", "--expire-in", "2h", "--idle-after", "8h"]).await.unwrap();
+    assert!(w.reap(&["set", "bravo", "--hard"]).await.unwrap_err().to_string().contains("no idle window"));
+    w.reap(&["clear", "bravo", "--idle"]).await.unwrap();
+    w.reap(&["set", "bravo", "--hard"]).await.unwrap();
+    assert!(w.state().pods["runpod:pb"].is_hard());
+    // `up --lifespan` resolves to a hard expiry.
+    let (policy, _) = resolve_create_policy(&w.cfg, Some("90m"), None, None, true, w.now(), &|_| None).unwrap().unwrap();
+    assert_eq!(policy, CreatePolicy { expires_at: Some(w.now() + 5400), idle_after_secs: None, hard: true });
+    assert!(resolve_create_policy(&w.cfg, None, None, None, true, w.now(), &|_| None).is_err(), "--hard alone");
+    assert_eq!(super::create_flags_refusal(&w.cfg, "vast", true), None, "hard on Vast is fine");
+    assert!(super::create_flags_refusal(&w.cfg, "vast", false).is_some(), "soft on Vast still refused");
 }

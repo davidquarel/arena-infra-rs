@@ -320,6 +320,8 @@ async fn refresh(
     arena_core::spend::record_listing(spend_path(cfg).as_deref(), &fresh, &pods, &Naming::from_config(cfg), listed_at);
     // Who each machine is for, from the ledger just written (the OWNER column).
     let owners = spend_path(cfg).map(|p| owners_by_key(&arena_core::spend::load(&p).0, &pods)).unwrap_or_default();
+    // Each machine's reap end time (the ENDS column), as `pods list` shows it.
+    let ends = ends_by_key(cfg, &pods, arena_core::snapshot::unix_now());
     // The Claude Code accounts forget the machines this listing shows are gone, then are read for
     // the detail pane.
     arena_core::claude::record_listing(claude_path(cfg).as_deref(), &fresh, listed_at);
@@ -380,6 +382,7 @@ async fn refresh(
     s.resets = backend_resets(provider, &display);
     s.refusals = backend_refusals(provider, &display);
     s.owners = owners;
+    s.ends = ends;
     s.claude = claude;
     s.publish(snap);
     s.last_refresh = Some(Instant::now());
@@ -593,6 +596,35 @@ pub(crate) fn spend_path(cfg: &Config) -> Option<std::path::PathBuf> {
         return None;
     }
     snapshot::state_file_path_for(cfg, arena_core::spend::SPEND_FILE).ok()
+}
+
+/// Each pod's ENDS label by [`mark_key`] — only those with a reap policy (`-` dropped). No
+/// reaper state here: none; a state that can't be read: `?` for every pod, as `pods list` says.
+pub(crate) fn ends_by_key(cfg: &Config, pods: &[Pod], now: u64) -> HashMap<String, String> {
+    let labels = match arena_core::reap::ends_labels(cfg, pods, now, local_tz_offset()) {
+        Ok(Some(l)) => l,
+        Ok(None) => return HashMap::new(),
+        Err(_) => vec!["?".to_string(); pods.len()],
+    };
+    pods.iter().zip(labels).filter(|(_, l)| l != "-").map(|(p, l)| (mark_key(p), l)).collect()
+}
+
+/// The local zone's offset (seconds) from `date +%z` (`+0200`), for the ENDS labels; 0 when it
+/// can't be read.
+fn local_tz_offset() -> i64 {
+    let Ok(out) = std::process::Command::new("date").arg("+%z").output() else { return 0 };
+    let s = String::from_utf8_lossy(&out.stdout);
+    let s = s.trim();
+    let (sign, digits) = match s.as_bytes().first() {
+        Some(b'+') => (1, &s[1..]),
+        Some(b'-') => (-1, &s[1..]),
+        _ => return 0,
+    };
+    if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return 0;
+    }
+    let (h, m): (i64, i64) = (digits[..2].parse().unwrap_or(0), digits[2..].parse().unwrap_or(0));
+    sign * (h * 3600 + m * 60)
 }
 
 /// Each owned pod's owner by [`mark_key`] (per instance: provider + id, never the name a reused

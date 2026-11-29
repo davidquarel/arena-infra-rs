@@ -262,7 +262,8 @@ pub(crate) fn pods_table(f: &mut Frame, shared: &Shared, ui: &Ui, area: Rect, wi
     // PROGRESS is what PROGRESS_CMD reports, so only with one set.
     let want_progress = ui.cfg.get("PROGRESS_CMD").is_some_and(|c| !c.trim().is_empty());
     // OWNER: while some pod has an owner (`--owner`, `spend assign`).
-    let c = columns::columns(area.width as usize, proxy_w, shared.ai.is_some(), !shared.owners.is_empty(), want_progress, with_spark);
+    // ENDS: while some pod has a reap policy (`up --lifespan`, `pods reap set`).
+    let c = columns::columns(area.width as usize, proxy_w, shared.ai.is_some(), !shared.owners.is_empty(), !shared.ends.is_empty(), want_progress, with_spark);
     let now = shared.snap.generated_at;
 
     let mut header_cells = vec!["", "P", "NAME", "STATUS", "M", "SET", "GPU", "GPU%"];
@@ -286,6 +287,9 @@ pub(crate) fn pods_table(f: &mut Frame, shared: &Shared, ui: &Ui, area: Rect, wi
     }
     if c.owner {
         header_cells.push("OWNER");
+    }
+    if c.ends {
+        header_cells.push("ENDS");
     }
     if c.host {
         header_cells.push("CPU%");
@@ -412,6 +416,12 @@ pub(crate) fn pods_table(f: &mut Frame, shared: &Shared, ui: &Ui, area: Rect, wi
                 // Empty for a pod with no owner; a long name is cut (the detail view has it whole).
                 cells.push(Cell::from(shared.owners.get(&mark_key(p)).map(|o| truncate(o, columns::OWNER_W)).unwrap_or_default()));
             }
+            if c.ends {
+                // Empty for a pod with no policy; a hard or overdue end time stands out.
+                let e = shared.ends.get(&mark_key(p)).map(String::as_str).unwrap_or_default();
+                let style = if e.starts_with("HARD") || e.starts_with("OVERDUE") { Style::default().fg(Color::Yellow) } else { Style::default() };
+                cells.push(Cell::from(truncate(e, columns::ENDS_W)).style(style));
+            }
             if c.host {
                 // Host CPU% and RAM% (both coloured by load); exact RAM GB is in detail.
                 let cpu = m.and_then(|m| m.cpu_pct);
@@ -486,6 +496,9 @@ pub(crate) fn pods_table(f: &mut Frame, shared: &Shared, ui: &Ui, area: Rect, wi
     }
     if c.owner {
         widths.push(Constraint::Length(columns::OWNER_W as u16)); // OWNER (e.g. "alice")
+    }
+    if c.ends {
+        widths.push(Constraint::Length(columns::ENDS_W as u16)); // ENDS (e.g. "HARD 18:00 (in 5h)")
     }
     if c.host {
         widths.push(Constraint::Length(4)); // CPU%

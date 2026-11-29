@@ -31,6 +31,9 @@ pub(crate) const SAVED_W: usize = 4;
 pub(crate) const AI_W: usize = 9;
 /// OWNER: a first name (`alice`, `christo…`); the detail view has the whole one.
 pub(crate) const OWNER_W: usize = 8;
+/// ENDS: the reaper's end time, `HARD 18:00 (in 5h)`, `OVERDUE 35m`, `idle 3h/8h` (cut past
+/// this; the detail view has it whole).
+pub(crate) const ENDS_W: usize = 18;
 /// PROGRESS's fixed budget beside the graphs.
 pub(crate) const PROGRESS_W: usize = 16;
 /// DISK, BRANCH, MEM, RTT, TEMP: `12/100G`, `w1d2`, `120/240G`, `180ms`, `85C`.
@@ -57,6 +60,7 @@ pub(crate) struct Columns {
     pub saved: bool,
     pub ai: bool,
     pub owner: bool,
+    pub ends: bool,
     pub host: bool,
     pub progress: bool,
     pub spark: bool,
@@ -84,9 +88,11 @@ pub(crate) fn columns_that_fit(w: usize, core: &[usize], optional: &[usize]) -> 
 
 /// The columns for a table `w` wide. `proxy_w`: the widest PROXY cell this refresh (never under
 /// [`PROXY_W`]); `ai`: an `AI$` column is wanted (a provisioning key is configured); `owner`:
-/// an OWNER column is wanted (some pod has an owner); `want_progress`: `PROGRESS_CMD` is set;
+/// an OWNER column is wanted (some pod has an owner); `ends`: an ENDS column is wanted (some pod
+/// has a reap policy — it comes first of the extras: an end time is what keeps a machine from
+/// being forgotten); `want_progress`: `PROGRESS_CMD` is set;
 /// `with_spark`: the graphs are wanted (not in the detail view's split). Pure.
-pub(crate) fn columns(w: usize, proxy_w: usize, ai: bool, owner: bool, want_progress: bool, with_spark: bool) -> Columns {
+pub(crate) fn columns(w: usize, proxy_w: usize, ai: bool, owner: bool, ends: bool, want_progress: bool, with_spark: bool) -> Columns {
     let proxy_w = proxy_w.max(PROXY_W);
     // mark, P, NAME, STAT, M, SET, GPU, GPU%, $/H, HLTH, PROXY.
     let core = [1, 1, NAME_W.0, 4, 1, 4, GPU_W.0, 4, 6, HEALTH_W, proxy_w];
@@ -98,6 +104,7 @@ pub(crate) fn columns(w: usize, proxy_w: usize, ai: bool, owner: bool, want_prog
     // width and a space; a widened one only what it adds.
     #[derive(Clone, Copy)]
     enum Extra {
+        Ends,
         Saved,
         Ai,
         Owner,
@@ -106,6 +113,7 @@ pub(crate) fn columns(w: usize, proxy_w: usize, ai: bool, owner: bool, want_prog
         Host,
     }
     let extras = [
+        (Extra::Ends, ENDS_W + 1),
         (Extra::Saved, SAVED_W + 1),
         (Extra::Ai, AI_W + 1),
         (Extra::Owner, OWNER_W + 1),
@@ -117,6 +125,7 @@ pub(crate) fn columns(w: usize, proxy_w: usize, ai: bool, owner: bool, want_prog
         let wanted = |e: &Extra| match e {
             Extra::Ai => ai,
             Extra::Owner => owner,
+            Extra::Ends => ends,
             _ => true,
         };
         for (extra, cost) in extras.into_iter().filter(|(e, _)| wanted(e)) {
@@ -125,6 +134,7 @@ pub(crate) fn columns(w: usize, proxy_w: usize, ai: bool, owner: bool, want_prog
             }
             used += cost;
             match extra {
+                Extra::Ends => c.ends = true,
                 Extra::Saved => c.saved = true,
                 Extra::Ai => c.ai = true,
                 Extra::Owner => c.owner = true,
@@ -190,17 +200,17 @@ mod tests {
         ];
         for &(name, shown, with_ai, without) in cases {
             for (ai, first) in [(true, with_ai), (false, without)] {
-                let at = (60..=260).find(|&w| shown(&columns(w, 5, ai, false, true, true)));
+                let at = (60..=260).find(|&w| shown(&columns(w, 5, ai, false, false, true, true)));
                 assert_eq!(at.unwrap_or(usize::MAX), first, "{name} ai={ai}");
-                assert!((first.min(261)..=260).all(|w| shown(&columns(w, 5, ai, false, true, true))), "{name} ai={ai} stays");
+                assert!((first.min(261)..=260).all(|w| shown(&columns(w, 5, ai, false, false, true, true))), "{name} ai={ai} stays");
             }
         }
         // Without graphs (the detail view's split), PROGRESS needs only its own room.
-        assert!(!columns(146, 5, true, false, true, false).progress && columns(157, 5, true, false, true, false).progress);
+        assert!(!columns(146, 5, true, false, false, true, false).progress && columns(157, 5, true, false, false, true, false).progress);
         // Every column the layout picks fits whole: the table is never wider than the terminal.
         for w in 69..=260 {
             for ai in [true, false] {
-                let c = columns(w, 5, ai, false, true, true);
+                let c = columns(w, 5, ai, false, false, true, true);
                 let mut cols = vec![1, 1, c.name_w, 4, 1, 4, c.gpu_w, 4, 6, HEALTH_W, c.proxy_w];
                 for (on, width) in [(c.disk, 9), (c.branch, 6), (c.mem, 9), (c.rtt, 5), (c.temp, 4), (c.saved, SAVED_W), (c.ai, AI_W)] {
                     if on {
@@ -220,10 +230,10 @@ mod tests {
             }
         }
         // A wide stale port (`10003!`) widens PROXY rather than losing its mark.
-        assert_eq!(columns(120, 6, false, false, false, true).proxy_w, 6);
-        assert_eq!(columns(120, 3, false, false, false, true).proxy_w, 5);
+        assert_eq!(columns(120, 6, false, false, false, false, true).proxy_w, 6);
+        assert_eq!(columns(120, 3, false, false, false, false, true).proxy_w, 5);
         // The detail view's split gets no graphs.
-        assert!(!columns(250, 5, true, false, false, false).spark);
+        assert!(!columns(250, 5, true, false, false, false, false).spark);
     }
 
     /// OWNER (while some pod has an owner) comes after AI$ and before the wider GPU names, and
@@ -232,14 +242,34 @@ mod tests {
     #[test]
     fn the_owner_column_fits_after_ai_and_drops_first() {
         for ai in [true, false] {
-            let first = (60..=260).find(|&w| columns(w, 5, ai, true, true, true).owner).unwrap();
+            let first = (60..=260).find(|&w| columns(w, 5, ai, true, false, true, true).owner).unwrap();
             let after_ai = if ai { 122 } else { 112 } + OWNER_W + 1;
             assert_eq!(first, after_ai, "ai={ai}");
-            assert!((first..=260).all(|w| columns(w, 5, ai, true, true, true).owner), "stays");
+            assert!((first..=260).all(|w| columns(w, 5, ai, true, false, true, true).owner), "stays");
             for w in 60..=260 {
-                let (with, without) = (columns(w, 5, ai, true, true, true), columns(w, 5, ai, false, true, true));
+                let (with, without) = (columns(w, 5, ai, true, false, true, true), columns(w, 5, ai, false, false, true, true));
                 assert!(!without.owner);
                 assert_eq!((with.disk, with.branch, with.mem, with.rtt, with.temp, with.saved, with.ai), (without.disk, without.branch, without.mem, without.rtt, without.temp, without.saved, without.ai), "{w}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod ends_tests {
+    use super::*;
+
+    /// ENDS (while some pod has a reap policy) is the first extra to come in, and without
+    /// policies the layout is what it was.
+    #[test]
+    fn the_ends_column_comes_first_of_the_extras_and_only_with_policies() {
+        for ai in [false, true] {
+            let first = (60..=260).find(|&w| columns(w, 5, ai, false, true, true, true).ends).unwrap();
+            let first_saved = (60..=260).find(|&w| columns(w, 5, ai, false, false, true, true).saved).unwrap();
+            assert_eq!(first, first_saved - SAVED_W - 1 + ENDS_W + 1, "ENDS takes the first extra's place (ai={ai})");
+            assert!((first..=260).all(|w| columns(w, 5, ai, false, true, true, true).ends), "stays");
+            for w in 60..=260 {
+                assert!(!columns(w, 5, ai, false, false, true, true).ends, "no policies, no column");
             }
         }
     }

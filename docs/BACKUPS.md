@@ -1201,6 +1201,36 @@ only probes (read-only) and prints the plan (`WOULD TERMINATE`); `reap run --app
 NTP-synced clock and, with no terminal, `--yes` — at most `REAP_MAX_PER_RUN` (default 1) per run and
 `REAP_MAX_PER_DAY` (10) per 24 h.
 
+#### Hard expiry: temporary machines (`--hard`, `--lifespan`)
+
+A **hard** end time is for a machine started for one job — a GPU rented for an experiment — that
+must not outlive it, even if the job hangs, the person who started it forgets, or the agent that
+started it crashes. `pods up/create --lifespan 6h` (the same as `--expire-in 6h --hard`), or
+`reap set <names> --expire-in 6h --hard` on a running one, records a hard expiry; at that time the
+next `reap run --apply` **terminates the machine whatever it is doing, with no backup**: no probe,
+no SSH (but the one `wall` warning an hour before), no "in use" or "unreachable" deferral, no
+backup destination needed, not counted against `REAP_MAX_PER_RUN`/`REAP_MAX_PER_DAY`. Copy off
+what you need before then.
+
+- **Any provider arena can terminate**, Vast and Shadeform included (a soft policy is never
+  reaped there): the terminate is by provider id, after a fresh re-listing under the same name.
+- **Still the operator's switches**: `REAP_ENABLED=1` in the config file and the reap cron line
+  (`cron install --reap apply`), an NTP-synced clock, no `reap hold`, no pin, no lock reported on
+  (Vast reports none: no lock), the policy's name still the pod's, no `-old`/`-new` twin, every
+  provider listed. Like a soft expiry it is first *seen* passed by one run and acted on by a run
+  at least 10 minutes later — so with the cron's four runs an hour, a machine goes 10–25 minutes
+  after its end time.
+- **Any status**: a stopped or exited machine is terminated too (it still bills its disk).
+- **Change it**: `reap set <name> --extend 2h` (or `--expire-in`/`--expire-at`) moves it;
+  `reap set <name> --soft` makes it a normal (backup-first, never-in-use) expiry — refused on Vast;
+  `reap clear <name>` removes it. A hard policy has no idle window (`--idle-after` is refused).
+- **Seen**: `pods list`'s ENDS column and the dashboard's ENDS column say `HARD 18:00 (in 5h)` /
+  `HARD: due (12m ago)`; the pod's login notice says it will be deleted with no backup.
+
+A shutdown from inside the machine is no substitute: on Hetzner `shutdown -h now` leaves the server
+`off` but listed and still billing (checked 2026-11-29), and a stopped Vast or RunPod pod still
+bills its disk.
+
 #### What acting on a pod does
 
 Acting on a pod: the deciding look taken again if over 60 s old, a durable write-ahead, the git

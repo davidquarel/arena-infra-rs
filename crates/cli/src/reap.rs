@@ -83,6 +83,14 @@ pub(crate) enum ReapCmd {
         /// A note kept with the policy.
         #[arg(long)]
         note: Option<String>,
+        /// Make the end time HARD: terminate then, whatever runs, with NO backup
+        ///
+        /// For a temporary machine for a job; any provider (Vast included). No idle window.
+        #[arg(long, conflicts_with_all = ["soft", "idle_after"])]
+        hard: bool,
+        /// Make a hard end time soft again (the reaper's usual backup-first, never-in-use rules).
+        #[arg(long)]
+        soft: bool,
         /// Preview only.
         #[arg(long, visible_aliases = ["dryrun", "dry"])]
         dry_run: bool,
@@ -330,8 +338,9 @@ async fn reap_cmd(cmd: ReapCmd, env: &ReapEnv<'_>) -> Result<()> {
             };
             handle_run(env, &sel, asked, max, json).await
         }
-        ReapCmd::Set { expire_in, expire_at, extend, idle_after, note, dry_run, sel } => {
-            let ask = SetAsk { expire_in, expire_at, extend, idle_after, note };
+        ReapCmd::Set { expire_in, expire_at, extend, idle_after, note, hard, soft, dry_run, sel } => {
+            let hard = if hard { Some(true) } else if soft { Some(false) } else { None };
+            let ask = SetAsk { expire_in, expire_at, extend, idle_after, note, hard };
             handle_set(env, &sel, ask, dry_run).await
         }
         ReapCmd::Clear { expire, idle, dry_run, sel } => handle_clear(env, &sel, expire, idle, dry_run).await,
@@ -402,6 +411,8 @@ pub(crate) struct SetAsk {
     pub extend: Option<String>,
     pub idle_after: Option<String>,
     pub note: Option<String>,
+    /// `--hard` (Some(true)) / `--soft` (Some(false)); `None` keeps what the policy has.
+    pub hard: Option<bool>,
 }
 
 /// What `--expire-in/--expire-at/--idle-after` at `up`/`create` resolve to — once, at command
@@ -410,6 +421,8 @@ pub(crate) struct SetAsk {
 pub(crate) struct CreatePolicy {
     pub expires_at: Option<u64>,
     pub idle_after_secs: Option<u64>,
+    /// `--hard` / `--lifespan`: a hard expiry (no probe, no backup).
+    pub hard: bool,
 }
 
 /// Resolve `--expire-in DUR | --expire-at TIME` and `--idle-after DUR` for `up`/`create` at `now`
@@ -421,11 +434,18 @@ pub(crate) fn resolve_create_policy(
     expire_in: Option<&str>,
     expire_at: Option<&str>,
     idle_after: Option<&str>,
+    hard: bool,
     now: u64,
     resolve_local: &dyn Fn(&str) -> Option<i64>,
 ) -> Result<Option<(CreatePolicy, Store)>> {
     if expire_in.is_none() && expire_at.is_none() && idle_after.is_none() {
+        if hard {
+            anyhow::bail!("--hard needs an end time: --expire-in DUR or --expire-at TIME (or use --lifespan DUR)");
+        }
         return Ok(None);
+    }
+    if hard && idle_after.is_some() {
+        anyhow::bail!("a hard expiry has no idle window: drop --idle-after or --hard");
     }
     if expire_in.is_some() && expire_at.is_some() {
         anyhow::bail!("pass --expire-in or --expire-at, not both");
@@ -445,15 +465,22 @@ pub(crate) fn resolve_create_policy(
         .map(|d| core_reap::parse_dur(d).and_then(|s| core_reap::check_idle_after(s, settings.idle_floor_secs)))
         .transpose()
         .map_err(anyhow::Error::msg)?;
-    Ok(Some((CreatePolicy { expires_at, idle_after_secs }, store)))
+    if hard && expires_at.is_none() {
+        anyhow::bail!("--hard needs an end time: --expire-in DUR or --expire-at TIME (or use --lifespan DUR)");
+    }
+    Ok(Some((CreatePolicy { expires_at, idle_after_secs, hard }, store)))
 }
 
 /// `up`/`create --expire-in/--expire-at/--idle-after` on a provider the reaper never acts on
 /// (RR2): the refusal, before anything is created — the same rule (and words) as `reap set`'s.
 /// `provider` = where the pods would be created.
 /// Why not: the capability table's sentence ([`judge::provider_refusal`]).
-pub(crate) fn create_flags_refusal(cfg: &Config, provider: &str) -> Option<String> {
+pub(crate) fn create_flags_refusal(cfg: &Config, provider: &str, hard: bool) -> Option<String> {
     let probe = Pod { provider: provider.to_string(), ..Default::default() };
+    if hard {
+        return judge::hard_provider_refusal(&probe)
+            .map(|why| format!("refusing --hard/--lifespan: pods on {provider} can't be terminated by arena — {why}; nothing was created"));
+    }
     judge::provider_refusal(&probe, runpod_v2(cfg)).map(|why| {
         format!(
             "refusing --expire-in/--expire-at/--idle-after: pods on {} are never reaped — {why}; nothing was created",
@@ -466,7 +493,8 @@ pub(crate) fn create_flags_refusal(cfg: &Config, provider: &str) -> Option<Strin
 /// replacements included). A failure is said, loudly — the pod exists without the policy the
 /// operator asked for — never fatal to the create.
 pub(crate) fn record_created(store: &Store, pod: &Pod, policy: CreatePolicy, now: u64, set_by: &str) {
-    let rec = PodPolicy::new(pod, policy.expires_at, policy.idle_after_secs, now, set_by, None);
+    let mut rec = PodPolicy::new(pod, policy.expires_at, policy.idle_after_secs, now, set_by, None);
+    rec.hard = policy.hard;
     let key = rec.key();
     match store.update(|s| {
         s.pods.insert(key.clone(), rec.clone());
@@ -497,7 +525,7 @@ async fn pick(env: &ReapEnv<'_>, sel: &Select, verb: &str) -> Result<(Vec<Pod>, 
 
 /// Why `pod` can never have a reap policy (`None` = it can): off the list, a staff `@` box, a
 /// `-old`/`-new` twin, a name two pods share, or a provider the reaper doesn't act on.
-fn never_reaped(pod: &Pod, all: &[Pod], naming: &Naming, runpod_v2: bool) -> Option<String> {
+fn never_reaped(pod: &Pod, all: &[Pod], naming: &Naming, runpod_v2: bool, hard: bool) -> Option<String> {
     if !naming.reapable(&pod.name) {
         return Some(format!("{} is not one of this cohort's MACHINE_NAME_LIST machines (staff `@` box, twin or off-list)", pod.name));
     }
@@ -508,8 +536,16 @@ fn never_reaped(pod: &Pod, all: &[Pod], naming: &Naming, runpod_v2: bool) -> Opt
     if all.iter().any(|p| twins.contains(&p.name)) {
         return Some(format!("{} has a -old/-new twin listed (a replace/migrate in progress)", pod.name));
     }
+    if hard {
+        // A hard expiry only needs a terminate (Vast included).
+        return judge::hard_provider_refusal(pod).map(|why| format!("{} is on {} — {why}", pod.name, pod.provider));
+    }
     if let Some(why) = judge::provider_refusal(pod, runpod_v2) {
-        return Some(format!("{} is on {} — {why}", pod.name, if pod.provider == "runpod" { "RunPod REST v1" } else { &pod.provider }));
+        return Some(format!(
+            "{} is on {} — {why} (a HARD expiry, `--hard`, works on any provider arena can terminate)",
+            pod.name,
+            if pod.provider == "runpod" { "RunPod REST v1" } else { &pod.provider }
+        ));
     }
     None
 }
@@ -545,13 +581,14 @@ fn runpod_v2(cfg: &Config) -> bool {
 
 /// Split the picked pods into those that may have a policy and the rest: a NAMED one that
 /// can't is an error; under --all it's skipped with a count.
-fn reapable_only(env: &ReapEnv<'_>, sel: &Select, picked: Vec<Pod>, all: &[Pod]) -> Result<Vec<Pod>> {
+/// `hard(pod)`: whether the policy it would get is a hard expiry.
+fn reapable_only(env: &ReapEnv<'_>, sel: &Select, picked: Vec<Pod>, all: &[Pod], hard: &dyn Fn(&Pod) -> bool) -> Result<Vec<Pod>> {
     let naming = Naming::from_config(env.cfg);
     let v2 = runpod_v2(env.cfg);
     let mut ok = Vec::new();
     let mut skipped = Vec::new();
     for p in picked {
-        match never_reaped(&p, all, &naming, v2) {
+        match never_reaped(&p, all, &naming, v2, hard(&p)) {
             None => ok.push(p),
             Some(why) if sel.args().names_pods() => anyhow::bail!("{why} — never reaped, so it can't have a reap policy"),
             Some(_) => skipped.push(p.name.clone()),
@@ -605,13 +642,14 @@ fn describe_time(at: u64, now: u64, tz: i64) -> String {
 async fn handle_set(env: &ReapEnv<'_>, sel: &Select, ask: SetAsk, dry_run: bool) -> Result<()> {
     let settings = settings_for(env.cfg)?;
     let store = store_for(env.cfg)?;
-    if ask.expire_in.is_none() && ask.expire_at.is_none() && ask.extend.is_none() && ask.idle_after.is_none() && ask.note.is_none() {
-        anyhow::bail!("nothing to set: pass --expire-in/--expire-at/--extend and/or --idle-after (or --note)");
+    if ask.expire_in.is_none() && ask.expire_at.is_none() && ask.extend.is_none() && ask.idle_after.is_none() && ask.note.is_none() && ask.hard.is_none() {
+        anyhow::bail!("nothing to set: pass --expire-in/--expire-at/--extend and/or --idle-after (or --hard/--soft, --note)");
     }
     // The state must be readable before anything is listed (a corrupt one: said now).
-    store.load()?;
+    let before = store.load()?;
     let (picked, all) = pick(env, sel, "set a reap policy on").await?;
-    let pods = reapable_only(env, sel, picked, &all)?;
+    let hard_of = |p: &Pod| ask.hard.unwrap_or_else(|| before.pods.get(&core_reap::key(&p.provider, &p.id)).is_some_and(|o| o.hard));
+    let pods = reapable_only(env, sel, picked, &all, &hard_of)?;
     if pods.is_empty() {
         (env.out)("(no pods to set a policy on)");
         return Ok(());
@@ -622,8 +660,8 @@ async fn handle_set(env: &ReapEnv<'_>, sel: &Select, ask: SetAsk, dry_run: bool)
     // Every value from the record as it is NOW, re-read under the state lock (RR7): another
     // `reap set` (an `--extend` from another terminal) that finished while this one was
     // listing the fleet is built on, never overwritten with what this one read before it.
-    /// Per pod: its new `expires_at` and `idle_after_secs`, and whether it is pinned now.
-    type SetPlan = Vec<(Pod, Option<u64>, Option<u64>, bool)>;
+    /// Per pod: its new `expires_at`, `idle_after_secs` and hardness, and whether it is pinned now.
+    type SetPlan = Vec<(Pod, Option<u64>, Option<u64>, bool, bool)>;
     let decide = |s: &ReapState| -> std::result::Result<SetPlan, String> {
         let mut plan = Vec::new();
         for p in &pods {
@@ -632,7 +670,14 @@ async fn handle_set(env: &ReapEnv<'_>, sel: &Select, ask: SetAsk, dry_run: bool)
             if exp.is_none() && idle.is_none() {
                 return Err(format!("{}: a policy needs an end time or an idle window", p.name));
             }
-            plan.push((p.clone(), exp, idle, s.pinned(&p.name, &p.id, now)));
+            let hard = ask.hard.unwrap_or_else(|| old.is_some_and(|o| o.hard));
+            if hard && (exp.is_none() || idle.is_some()) {
+                return Err(format!("{}: a hard expiry needs an end time and no idle window (`reap clear --idle`, or --soft)", p.name));
+            }
+            if hard && hard_of(p) != hard {
+                return Err(format!("{}: its policy changed while this ran — run it again", p.name));
+            }
+            plan.push((p.clone(), exp, idle, hard, s.pinned(&p.name, &p.id, now)));
         }
         Ok(plan)
     };
@@ -641,7 +686,7 @@ async fn handle_set(env: &ReapEnv<'_>, sel: &Select, ask: SetAsk, dry_run: bool)
     } else {
         store.update(|s| {
             let plan = decide(s)?;
-            for (p, exp, idle, _) in &plan {
+            for (p, exp, idle, hard, _) in &plan {
                 let k = core_reap::key(&p.provider, &p.id);
                 let rec = s.pods.entry(k).or_insert_with(|| PodPolicy::new(p, None, None, now, "set", None));
                 rec.name = p.name.clone();
@@ -652,8 +697,13 @@ async fn handle_set(env: &ReapEnv<'_>, sel: &Select, ask: SetAsk, dry_run: bool)
                 if *idle != rec.idle_after_secs {
                     rec.warned_soon = false;
                 }
+                if *hard != rec.hard {
+                    rec.first_due_seen = None;
+                    rec.warned_soon = false;
+                }
                 rec.expires_at = *exp;
                 rec.idle_after_secs = *idle;
+                rec.hard = *hard;
                 rec.set_at = now;
                 rec.set_by = "set".into();
                 if note.is_some() {
@@ -664,9 +714,11 @@ async fn handle_set(env: &ReapEnv<'_>, sel: &Select, ask: SetAsk, dry_run: bool)
         })?
     };
     // What was saved, in words.
-    for (p, exp, idle, pinned) in &plan {
+    for (p, exp, idle, hard, pinned) in &plan {
         let mut parts = Vec::new();
-        if let Some(e) = exp {
+        if let (true, Some(e)) = (*hard, exp) {
+            parts.push(format!("HARD expiry {} — terminated then whatever it is doing, NO backup", describe_time(*e, now, env.tz)));
+        } else if let Some(e) = exp {
             parts.push(format!("expires {}", describe_time(*e, now, env.tz)));
         }
         if let Some(w) = idle {
@@ -675,8 +727,8 @@ async fn handle_set(env: &ReapEnv<'_>, sel: &Select, ask: SetAsk, dry_run: bool)
         let mut warn = Vec::new();
         match core_reap::lock_state(p) {
             Some(true) => warn.push("locked — never reaped while locked"),
-            None => warn.push("its lock state isn't reported — never reaped until it is"),
-            Some(false) => {}
+            None if !*hard => warn.push("its lock state isn't reported — never reaped until it is"),
+            _ => {}
         }
         if *pinned {
             warn.push("pinned — never reaped while pinned");
@@ -784,6 +836,7 @@ async fn handle_clear(env: &ReapEnv<'_>, sel: &Select, expire: bool, idle: bool,
                 if both || expire {
                     rec.expires_at = None;
                     rec.first_due_seen = None;
+                    rec.hard = false;
                 }
                 if both || idle {
                     rec.idle_after_secs = None;
@@ -1518,6 +1571,10 @@ async fn handle_run(env: &ReapEnv<'_>, sel: &Select, asked: Mode, max: Option<u3
     let gate_ctx = GateCtx { naming: &ctx.naming, runpod_v2: runpod_v2(cfg), pins: &state.pins, listed: &ok_pods, now };
     let mut decided: BTreeMap<String, Decision> = BTreeMap::new();
     let mut jobs: Vec<ProbeJob> = Vec::new();
+    // HARD expiries: never probed, never backed up — decided here from the listing alone.
+    // `hard_due`: may act this run; `hard_seen`: first seen past its end time (clock verified).
+    let mut hard_due: Vec<String> = Vec::new();
+    let mut hard_seen: BTreeMap<String, u64> = BTreeMap::new();
     for (k, pol) in &state.pods {
         if wanted.as_ref().is_some_and(|w| !w.contains(k)) {
             continue;
@@ -1527,6 +1584,27 @@ async fn handle_run(env: &ReapEnv<'_>, sel: &Select, asked: Mode, max: Option<u3
             Some(Err(_)) => Listed::Failed,
             Some(Ok(pods)) => pods.iter().find(|p| p.id == pol.id).map_or(Listed::Gone, Listed::Pod),
         };
+        if pol.is_hard() {
+            let d = match judge::hard_gate(pol, listed, &gate_ctx, now) {
+                Ok(_) => {
+                    let mut view = pol.clone();
+                    if clock_ok && view.first_due_seen.is_none() {
+                        view.first_due_seen = Some(now);
+                        hard_seen.insert(k.clone(), now);
+                    }
+                    if judge::hard_expiry_due(&view, now) {
+                        hard_due.push(k.clone());
+                        let row = if mode == Mode::Apply { Row::Candidate } else { Row::WouldReap };
+                        Decision { row, reasons: Vec::new(), notify: None, trigger: Some(Trigger::HardExpiry) }
+                    } else {
+                        Decision::of(Row::ExpiryConfirming)
+                    }
+                }
+                Err(row) => Decision::of(row),
+            };
+            decided.insert(k.clone(), d);
+            continue;
+        }
         match pre_ssh_gate(pol, listed, &gate_ctx) {
             Ok(pod) => match SshTarget::from_pod(pod, cfg) {
                 Ok(target) => jobs.push(ProbeJob { key: k.clone(), pod: pod.clone(), target, since: judge::plan_since(pol, now) }),
@@ -1589,7 +1667,10 @@ async fn handle_run(env: &ReapEnv<'_>, sel: &Select, asked: Mode, max: Option<u3
     }
 
     // G7 for whatever is due; R29 caps for what may act.
-    let due: Vec<String> = decided.iter().filter(|(_, d)| matches!(d.row, Row::Candidate | Row::WouldReap)).map(|(k, _)| k.clone()).collect();
+    // (A hard expiry backs nothing up: it needs no destination, and isn't capped — it is the
+    // operator's own deadline for a temporary machine.)
+    let due: Vec<String> =
+        decided.iter().filter(|(k, d)| matches!(d.row, Row::Candidate | Row::WouldReap) && !hard_due.contains(k)).map(|(k, _)| k.clone()).collect();
     let mut dest: Option<Dest> = None;
     if !due.is_empty() {
         match dest_check(cfg, &settings, &env.rsync).await {
@@ -1619,7 +1700,7 @@ async fn handle_run(env: &ReapEnv<'_>, sel: &Select, asked: Mode, max: Option<u3
     }
     let mut candidates: Vec<(String, Trigger, Option<u64>, u64)> = Vec::new();
     for (k, d) in &decided {
-        if d.row == Row::Candidate {
+        if d.row == Row::Candidate && !hard_due.contains(k) {
             let pol = &policies[k];
             let span = judge::idle_streak(&pol.observations).map_or(0, |s| s.span());
             candidates.push((k.clone(), d.trigger.unwrap_or(Trigger::Idle), pol.expires_at, span));
@@ -1648,6 +1729,12 @@ async fn handle_run(env: &ReapEnv<'_>, sel: &Select, asked: Mode, max: Option<u3
     let merged = store.update(|s| {
         for (k, d) in &decided {
             let Some(rec) = s.pods.get_mut(k) else { continue };
+            if let (Some(t), Some(seen_on)) = (hard_seen.get(k), state.pods.get(k)) {
+                // Only for the end time this run saw passed (a `reap set` since moved it).
+                if rec.first_due_seen.is_none() && rec.expires_at == seen_on.expires_at && rec.is_hard() {
+                    rec.first_due_seen = Some(*t);
+                }
+            }
             if let Some(p) = policies.get(k) {
                 if let Some(o) = p.observations.last() {
                     rec.observations.push(o.clone());
@@ -1683,6 +1770,25 @@ async fn handle_run(env: &ReapEnv<'_>, sel: &Select, asked: Mode, max: Option<u3
     // 12: act.
     let mut outcomes: BTreeMap<String, Row> = BTreeMap::new();
     let mut reaped_any = false;
+    if mode == Mode::Apply {
+        for k in &hard_due {
+            let Some(pol) = state.pods.get(k).cloned() else { continue };
+            let Some(pod) = ok_pods.iter().find(|p| core_reap::key(&p.provider, &p.id) == *k).cloned() else { continue };
+            match act_hard(&ctx, pol, pod, clock_ok).await {
+                Act::Done(row) => {
+                    reaped_any |= row == Row::Reaped;
+                    outcomes.insert(k.clone(), row);
+                }
+                Act::Abort(row, why) => {
+                    outcomes.insert(k.clone(), row);
+                    ctx.note(format!("reap stopped: {why}"));
+                    ctx.attention();
+                    break;
+                }
+            }
+            ctx.flush_log();
+        }
+    }
     if matches!(mode, Mode::Apply | Mode::Rehearse) {
         if let Some(dest) = dest.as_ref() {
             for k in &acting {
@@ -1834,7 +1940,9 @@ async fn warn_soon(ctx: &RunCtx<'_, '_>, state: &ReapState, decided: &BTreeMap<S
             continue;
         }
         let soon = match (pol.expires_at, pol.idle_after_secs) {
-            (Some(e), _) if e <= now + core_reap::WARN_LEAD => Some((Trigger::Expiry, e.saturating_sub(now))),
+            (Some(e), _) if e <= now + core_reap::WARN_LEAD => {
+                Some((if pol.is_hard() { Trigger::HardExpiry } else { Trigger::Expiry }, e.saturating_sub(now)))
+            }
             (_, Some(w)) => judge::idle_streak(&pol.observations)
                 .filter(|s| s.span() + core_reap::WARN_LEAD >= w)
                 .map(|s| (Trigger::Idle, w.saturating_sub(s.span()))),
@@ -2237,6 +2345,163 @@ async fn act_one(ctx: &RunCtx<'_, '_>, dest: &Dest, mut pol: PodPolicy, pod: Pod
     }
 }
 
+/// Act on one HARD expiry (apply mode): the trigger's proof, the run's gate (no destination,
+/// no caps), a durable write-ahead, a fresh re-listing of every provider and the state re-read,
+/// `REAP_ENABLED` re-read from the file — then the one terminate, through
+/// [`ReapTicket::issue_hard`]. No SSH and no backup: whatever is on the pod goes with it.
+async fn act_hard(ctx: &RunCtx<'_, '_>, pol: PodPolicy, pod: Pod, clock_ok: bool) -> Act {
+    let env = ctx.env;
+    let key = pol.key();
+    let name = pol.name.clone();
+    let trigger = Trigger::HardExpiry;
+    let now = (env.clock)();
+    let state_now = match ctx.store.load() {
+        Ok(s) => s,
+        Err(e) => return Act::Abort(Row::StateUnreadable, e.to_string()),
+    };
+    // The policy as it is now (a `reap set --extend` since the listing moves it).
+    let Some(pol) = state_now.pods.get(&key).cloned().filter(|p| p.name == pol.name) else {
+        ctx.log("act", Some(&name), Some(&key), Row::NoPolicy, &[], Some(trigger), vec![]);
+        return Act::Done(Row::NoPolicy);
+    };
+    let proof = match TriggerProof::hard(&pol, now) {
+        Ok(p) => p,
+        Err(row) => {
+            ctx.log("act", Some(&name), Some(&key), row, &[], Some(trigger), vec![]);
+            return Act::Done(row);
+        }
+    };
+    let inputs = RunInputs { mode: ctx.mode, enabled: ctx.settings.enabled, held: state_now.hold.is_some(), clock_ok, dest_ok: true, caps_left: 1 };
+    let run_gate = match RunGate::check(&inputs) {
+        Ok(g) => g,
+        Err(row) => {
+            ctx.log("act", Some(&name), Some(&key), row, &[], Some(trigger), vec![]);
+            return Act::Done(row);
+        }
+    };
+    let wal = match store::write_ahead(&ctx.store, &key, &ctx.run_id, trigger, (env.clock)()) {
+        Ok(w) => w,
+        Err(e) => return Act::Abort(Row::StateUnreadable, format!("{name}: the write-ahead couldn't be saved ({e}) — not terminated")),
+    };
+    // Re-list every provider (a twin may be on another); re-read the state.
+    let results: Vec<(String, std::result::Result<Vec<Pod>, String>)> =
+        env.provider.list_by_provider().await.into_iter().map(|(n, r)| (n, r.map_err(|e| e.to_string()))).collect();
+    let listed_at = (env.clock)();
+    let all_ok: Vec<Pod> = results.iter().filter_map(|(_, r)| r.as_ref().ok()).flatten().cloned().collect();
+    let partial = results.iter().any(|(_, r)| r.is_err());
+    let listed = match results.iter().find(|(n, _)| *n == pod.provider).map(|(_, r)| r) {
+        None => Listed::NotQueried,
+        Some(Err(_)) => Listed::Failed,
+        Some(Ok(pods)) => pods.iter().find(|p| p.id == pod.id).map_or(Listed::Gone, Listed::Pod),
+    };
+    let relist = match judge::relist_verdict_hard(listed, &all_ok, partial, &key, &name, listed_at, (env.clock)()) {
+        Ok(r) => r,
+        Err(row) => {
+            if row == Row::GoneBeforeReap {
+                let _ = ctx.store.update(|s| {
+                    s.pods.remove(&key);
+                    s.reaped.insert(key.clone(), hard_tombstone(&name, (env.clock)(), false));
+                    Ok(())
+                });
+            } else {
+                end_attempt(ctx, &key, None, None);
+            }
+            ctx.log("act", Some(&name), Some(&key), row, &[], Some(trigger), vec![]);
+            return Act::Done(row);
+        }
+    };
+    let reread = match ctx.store.load() {
+        Ok(s) => s,
+        Err(e) => {
+            end_attempt(ctx, &key, None, None);
+            return Act::Abort(Row::StateUnreadable, e.to_string());
+        }
+    };
+    let recheck = match recheck_state(&reread, &key, trigger, &[], (env.clock)()) {
+        Ok(r) => r,
+        Err(row) => {
+            end_attempt(ctx, &key, None, None);
+            ctx.log("act", Some(&name), Some(&key), row, &[], Some(trigger), vec![]);
+            return Act::Done(row);
+        }
+    };
+    let run_gate = match run_gate.still(enabled_in_file(env), reread.hold.is_some()) {
+        Ok(g) => g,
+        Err(row) => {
+            end_attempt(ctx, &key, None, None);
+            ctx.log("act", Some(&name), Some(&key), row, &[], Some(trigger), vec![]);
+            return Act::Done(row);
+        }
+    };
+    let ticket = match ReapTicket::issue_hard(run_gate, proof, wal, relist, recheck) {
+        Ok(t) => t,
+        Err(row) => {
+            end_attempt(ctx, &key, None, None);
+            ctx.log("act", Some(&name), Some(&key), row, &[], Some(trigger), vec![]);
+            return Act::Done(row);
+        }
+    };
+    let sent = match store::mark_sent(&ctx.store, &key, &ctx.run_id, (env.clock)()) {
+        Ok(m) => m,
+        Err(e) => {
+            end_attempt(ctx, &key, None, None);
+            return Act::Abort(Row::StateUnreadable, format!("the terminate of {name} couldn't be marked sent ({e}) — not sent"));
+        }
+    };
+    let terminate = arena_core::ratelimit::waits_within(REAP_RATE_WAIT, ticket.terminate(sent, env.provider));
+    let outcome = tokio::time::timeout(Duration::from_secs(120), terminate).await;
+    let now = (env.clock)();
+    match outcome {
+        Ok(Ok(())) => {
+            let saved = ctx.store.update(|s| {
+                s.pods.remove(&key);
+                s.reaped.insert(key.clone(), hard_tombstone(&name, now, true));
+                Ok(())
+            });
+            if let Err(e) = saved {
+                arena_core::out!(Err, "warning: {name} was terminated but the state couldn't be saved: {e}");
+                let _ = ctx.store.set_hold(Some(&Hold { reason: format!("the state couldn't be saved after reaping {name}"), set_at: now, auto: true }));
+                ctx.queue(None, NotifyKind::HoldSet, Some(&name), "terminated, but the state couldn't be saved — hold set");
+                ctx.attention();
+            }
+            ctx.queue(None, NotifyKind::Reaped, Some(&name), &format!("hard expiry: terminated at its end time, no backup; revoke its key: arena keys revoke {name}"));
+            ctx.log("act", Some(&name), Some(&key), Row::Reaped, &[], Some(trigger), vec![]);
+            Act::Done(Row::Reaped)
+        }
+        Ok(Err(e)) if e.is_locked() => {
+            end_attempt(ctx, &key, None, None);
+            ctx.log("act", Some(&name), Some(&key), Row::TerminateRefusedLocked, &[], Some(trigger), vec![]);
+            Act::Done(Row::TerminateRefusedLocked)
+        }
+        other => {
+            let why = match other {
+                Ok(Err(e)) => arena_core::fleet::clip(&e.to_string(), 200),
+                _ => "no answer within 120s".to_string(),
+            };
+            let _ = ctx.store.set_hold(Some(&Hold { reason: format!("terminating {name} failed: {why}"), set_at: now, auto: true }));
+            ctx.queue(None, NotifyKind::TerminateFailed, Some(&name), &format!("terminate failed ({why}) — hold set; check the pod by hand"));
+            ctx.log("act", Some(&name), Some(&key), Row::TerminateFailed, &[], Some(trigger), vec![]);
+            ctx.attention();
+            Act::Done(Row::TerminateFailed)
+        }
+    }
+}
+
+/// A hard expiry's tombstone: nothing was backed up.
+fn hard_tombstone(name: &str, at: u64, reaped: bool) -> Tombstone {
+    Tombstone {
+        at,
+        name: name.to_string(),
+        trigger: Some(Trigger::HardExpiry),
+        snapshot_dir: None,
+        big_dir: None,
+        branch: None,
+        recovered: false,
+        seen_after: 0,
+        not_reaped: !reaped,
+    }
+}
+
 /// A pod gone after a backup of this run: `reaped` = by this run's terminate; else it went
 /// before it (R37, `not_reaped` — its copy keeps its `-attempt` name).
 fn tombstone(name: &str, trigger: Trigger, b: &BackupProof, at: u64, reaped: bool) -> Tombstone {
@@ -2562,27 +2827,13 @@ const REAP_RATE_WAIT: Duration = Duration::from_secs(10);
 /// explicit `ARENA_STATE_DIR`, or no state file) — the column isn't shown; a state that can't be
 /// read shows `?` everywhere with one warning.
 pub(crate) fn ends_column(cfg: &Config, pods: &[Pod], now: u64, tz: i64) -> Option<Vec<String>> {
-    let store = Store::new(arena_core::snapshot::state_dir_explicit(cfg).ok()?);
-    let state = match store.load_if_any() {
-        Ok(Some(s)) => s,
-        Ok(None) => return None,
+    match core_reap::ends_labels(cfg, pods, now, tz) {
+        Ok(v) => v,
         Err(e) => {
             arena_core::out!(Err, "warning: the reaper's state can't be read ({e}) — ENDS shows ?");
-            return Some(vec!["?".into(); pods.len()]);
+            Some(vec!["?".into(); pods.len()])
         }
-    };
-    let naming = Naming::from_config(cfg);
-    let v2 = runpod_v2(cfg);
-    Some(
-        pods.iter()
-            .map(|p| {
-                let pol = state.pods.get(&core_reap::key(&p.provider, &p.id));
-                let pin = state.pins.iter().find(|x| x.holds(&p.name, &p.id, now));
-                let inert = pol.and_then(|pol| judge::inert_why(pol, p, pods, v2));
-                render::ends_label(pol, pin, p, &naming, inert.as_deref(), now, tz)
-            })
-            .collect(),
-    )
+    }
 }
 
 /// `pods rename`: keep the record's name (and a pin by that id) in step with the provider, under
