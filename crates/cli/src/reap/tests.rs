@@ -3143,6 +3143,8 @@ async fn hard_expiry_terminates_without_probe_or_backup() {
     let t = &s.reaped["vast:va"];
     assert_eq!((t.trigger, t.snapshot_dir.as_deref(), t.not_reaped), (Some(Trigger::HardExpiry), None, false), "{t:?}");
     assert!(!s.pods.contains_key("vast:va"));
+    assert!(s.attempts.is_empty(), "a hard expiry doesn't spend the soft reaper's daily cap");
+    assert!(out.contains("terminated at its hard end time (no backup)") && !out.contains("verified backup"), "{out}");
     assert!(w.notified().iter().any(|l| l.contains("hard expiry") && l.contains("devtest-alpha")), "{:?}", w.notified());
 }
 

@@ -2465,6 +2465,7 @@ async fn act_hard(ctx: &RunCtx<'_, '_>, pol: PodPolicy, pod: Pod, clock_ok: bool
                 ctx.attention();
             }
             ctx.queue(None, NotifyKind::Reaped, Some(&name), &format!("hard expiry: terminated at its end time, no backup; revoke its key: arena keys revoke {name}"));
+            ctx.whys.lock().unwrap().insert(key.clone(), "terminated at its hard end time (no backup)".into());
             ctx.log("act", Some(&name), Some(&key), Row::Reaped, &[], Some(trigger), vec![]);
             Act::Done(Row::Reaped)
         }

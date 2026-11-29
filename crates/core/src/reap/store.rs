@@ -298,7 +298,11 @@ pub fn write_ahead(store: &Store, key: &str, run_id: &str, trigger: Trigger, now
             return Err(format!("{key}: a terminate is already pending"));
         }
         p.terminating = Some(Terminating::new(run_id, trigger, now));
-        s.attempts.push(now);
+        // A hard expiry isn't capped (the operator's own deadline): it never spends the soft
+        // reaper's REAP_MAX_PER_DAY.
+        if trigger != Trigger::HardExpiry {
+            s.attempts.push(now);
+        }
         Ok(())
     })?;
     Ok(WriteAheadProof::saved(key, now))
