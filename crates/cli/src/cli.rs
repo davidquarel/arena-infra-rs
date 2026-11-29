@@ -1357,9 +1357,8 @@ pub(crate) struct ReapAtCreate {
     hard: bool,
     /// Temporary machine: TERMINATE it this long from now, NO backup (`6h`, `2d`)
     ///
-    /// The same as `--expire-in DUR --hard`. Any provider (Vast included). Needs REAP_ENABLED=1
-    /// and the reap cron line (`cron install --reap apply`). Change it later with `pods reap set
-    /// <name> --extend/--expire-in/--soft`, or `pods reap clear <name>`.
+    /// `--expire-in DUR --hard`, on any provider (Vast included). Needs REAP_ENABLED=1 and the
+    /// reap cron line. Change it with `pods reap set <name> --extend DUR` or `reap clear`.
     #[arg(long, value_name = "DUR", conflicts_with_all = ["expire_in", "expire_at", "idle_after", "hard"])]
     lifespan: Option<String>,
 }
